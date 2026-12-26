@@ -1,10 +1,11 @@
 import { onBackButtonPress } from '@tauri-apps/api/app';
 import '@fontsource-variable/geist';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { ArrowUp, Camera, Crosshair, GraduationCap, MessageSquareText, Mic, Orbit, PersonStanding, Play, Settings2, Square, Trash2, X } from 'lucide-react';
+import { ArrowUp, Camera, Check, Crosshair, GraduationCap, MessageSquareText, Mic, Orbit, PersonStanding, Play, Settings2, Square, Trash2, X } from 'lucide-react';
 import { openKeyPage } from '../lib/brain';
 import { allowPilot } from '../lib/pilot';
 import { lessons, unlearn, type Lesson } from '../lib/teach';
+import type { PendingAction } from '../lib/assistant';
 
 /**
  * The phone's face: one living core, one line of large text, one glass dock in thumb
@@ -61,7 +62,8 @@ function Lessons({ onRun }: { onRun: (name: string) => void }) {
 export function PhoneHud(p: {
   phase: Phase;
   linked: boolean;
-  local: boolean; // Gemma, on this phone, is answering
+  offline: boolean;
+  local: boolean; // local model on this phone is answering
   log: Line[];
   heard: string;
   callMe: string;
@@ -71,6 +73,9 @@ export function PhoneHud(p: {
   vision: boolean;
   pilot: boolean;
   pilotCard: 'old' | 'off' | 'ready' | null; // the pop-up at every switch-on
+  pendingAction: PendingAction | null;
+  onConfirmAction: () => void;
+  onCancelAction: () => void;
   onPilot: () => void;
   onPilotCard: (next: 'close' | 'start' | 'coffee') => void;
   draft: string;
@@ -102,7 +107,7 @@ export function PhoneHud(p: {
   const waiting = phase === 'thinking' && !(last?.role === 'ultron' && last.text);
   const head = p.heard || (waiting ? asked : talked && reply ? reply : p.vision ? '' : greeting(p.callMe));
   const size = head.length < 70 ? 'l' : head.length < 190 ? 'm' : 's';
-  const state = { idle: 'Tap the core to talk', listening: 'Listening', thinking: p.local ? 'Thinking on this phone. The first answer takes the longest.' : 'Thinking', speaking: 'Speaking' }[phase];
+  const state = { idle: 'Tap the core to talk', listening: 'Listening', thinking: p.local ? 'Thinking on this phone…' : 'Thinking', speaking: 'Speaking' }[phase];
   const busy = phase === 'thinking' || phase === 'speaking';
   const typed = !!p.draft.trim();
   const note = last?.role === 'system' ? last.text : p.waking ? 'The humanoid is loading. It needs the internet for that.' : '';
@@ -123,7 +128,7 @@ export function PhoneHud(p: {
       <header className="ph-top">
         <div className="ph-id">
           <b>ULTRON</b>
-          <span className={p.linked ? 'on' : ''}>{p.linked ? 'Linked to your PC' : 'Standalone'}</span>
+          <span className={p.linked ? 'on' : ''}>{p.offline ? 'Offline' : p.linked ? 'Linked to your PC' : 'Standalone'}</span>
         </div>
         <button className="ph-ico" onClick={p.onLook} aria-label={p.look === 'orb' ? 'Show the humanoid' : 'Show the orb'}>
           {p.look === 'orb' ? <PersonStanding size={22} /> : <Orbit size={22} />}
@@ -152,7 +157,22 @@ export function PhoneHud(p: {
         </section>
       )}
 
-      {!talked && !p.vision && (
+      {p.pendingAction && (
+        <section className="ph-confirm" role="alertdialog" aria-label="Confirm action">
+          <b>Confirmar ação</b>
+          <p>{p.pendingAction.summary}</p>
+          <div className="ph-confirm-btns">
+            <button type="button" className="ph-confirm-go" onClick={p.onConfirmAction}>
+              <Check size={16} aria-hidden /> Confirmar
+            </button>
+            <button type="button" onClick={p.onCancelAction}>
+              <X size={16} aria-hidden /> Cancelar
+            </button>
+          </div>
+        </section>
+      )}
+
+      {!talked && !p.vision && !p.pendingAction && (
         <div className="ph-ideas">
           <button onClick={p.onVision}><Camera size={16} aria-hidden /> Ask about what you see</button>
           <button onClick={p.onPilot}><Crosshair size={16} aria-hidden /> Pilot: I use your phone for you</button>
@@ -287,6 +307,11 @@ const CSS = `
 @keyframes ph-shine{from{background-position:130% 0}to{background-position:-30% 0}}
 @keyframes ph-up{from{opacity:0;transform:translateY(14px)}}
 .ph-note{margin:14px 0 0;padding:10px 16px;border-radius:16px;background:var(--glass);font-size:14px;line-height:1.45;color:var(--text)}
+.ph-confirm{flex:none;display:flex;flex-direction:column;gap:8px;margin:0 16px 12px;padding:14px 16px;border:1px solid var(--acc);border-radius:22px;background:rgba(24,8,8,.92)}
+.ph-confirm b{font-size:15px;font-weight:500}.ph-confirm p{margin:0;font-size:14px;line-height:1.45;color:var(--muted)}
+.ph-confirm-btns{display:flex;gap:8px;margin-top:4px}
+.ph-confirm-btns button{flex:1;display:inline-flex;align-items:center;justify-content:center;gap:6px;height:44px;border:1px solid var(--edge);border-radius:22px;background:var(--glass);color:var(--text);font:500 14px "Geist Variable",sans-serif}
+.ph-confirm-btns .ph-confirm-go{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 26%,transparent)}
 .ph-ideas{flex:none;display:flex;gap:8px;overflow-x:auto;padding:0 16px 14px;scrollbar-width:none;scroll-snap-type:x proximity;scroll-padding:16px}
 .ph-ideas button,.pv-asks button{flex:none;display:inline-flex;align-items:center;gap:8px;height:48px;padding:0 18px;border:1px solid var(--edge);border-radius:24px;background:var(--glass);color:var(--text);font:400 15px "Geist Variable",sans-serif;scroll-snap-align:start}
 .ph-dock{flex:none;display:flex;align-items:center;gap:4px;margin:0 14px 6px;padding:7px;border-radius:36px;background:var(--glass);backdrop-filter:blur(22px) saturate(1.5);box-shadow:inset 0 1px 0 rgba(255,255,255,.16),inset 0 0 0 1px var(--edge),0 12px 40px rgba(0,0,0,.5)}

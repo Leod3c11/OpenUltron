@@ -16,6 +16,7 @@ val tauriProperties = Properties().apply {
 
 android {
     compileSdk = 37
+    ndkVersion = "27.3.13750724"
     namespace = "com.ultron.phone"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
@@ -24,6 +25,29 @@ android {
         targetSdk = 37
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        externalNativeBuild {
+            cmake {
+                arguments += "-DCMAKE_BUILD_TYPE=Release"
+                arguments += "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
+                arguments += "-DBUILD_SHARED_LIBS=ON"
+                arguments += "-DLLAMA_BUILD_APP=OFF"
+                arguments += "-DLLAMA_BUILD_TESTS=OFF"
+                arguments += "-DLLAMA_BUILD_EXAMPLES=OFF"
+                arguments += "-DLLAMA_BUILD_TOOLS=OFF"
+                arguments += "-DLLAMA_BUILD_COMMON=ON"
+                arguments += "-DLLAMA_OPENSSL=OFF"
+                arguments += "-DGGML_NATIVE=OFF"
+                arguments += "-DGGML_BACKEND_DL=ON"
+                arguments += "-DGGML_CPU_ALL_VARIANTS=ON"
+                arguments += "-DGGML_LLAMAFILE=OFF"
+            }
+        }
+    }
+    externalNativeBuild {
+        cmake {
+            path("src/main/cpp/CMakeLists.txt")
+            version = "3.31.6"
+        }
     }
     buildTypes {
         getByName("debug") {
@@ -81,6 +105,17 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.4")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.0")
+}
+
+val llamaMissing = !rootProject.file("../../../third_party/llama.cpp/CMakeLists.txt").exists()
+val setupLlamaPath = rootProject.file("../../../scripts/setup-llama.sh").absolutePath
+val ensureLlamaCpp by tasks.registering(Exec::class) {
+    enabled = llamaMissing
+    commandLine("bash", setupLlamaPath)
+}
+
+tasks.named("preBuild") {
+    dependsOn(ensureLlamaCpp)
 }
 
 apply(from = file("tauri.build.gradle.kts"))

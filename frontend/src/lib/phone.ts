@@ -31,6 +31,7 @@ export type PhoneLink = {
   paid: Paid | ''; // the one paid AI you switched on, if any
   off: Provider[]; // free ones you switched off
   gemmaFirst: boolean;
+  offlineOnly: boolean; // never send chats, commands, or voice to external servers
 };
 
 const LINK = 'ultron.phone';
@@ -50,6 +51,7 @@ const DEFAULTS: PhoneLink = {
   paid: '',
   off: [],
   gemmaFirst: false,
+  offlineOnly: false,
 };
 
 export const onPhone = (): boolean => isTauri() && /Android/i.test(navigator.userAgent);
@@ -88,10 +90,10 @@ export const hub = (): string => (onPhone() && synced ? loadLink().address : '')
 /** Is the PC reachable right now? Updates hub(). On sync, uploads queued chat. */
 export async function checkLink(): Promise<boolean> {
   if (!onPhone()) return true;
-  const { address, key, standalone, paid } = loadLink();
+  const { address, key, standalone, paid, offlineOnly } = loadLink();
   const safeAddress = parseTailnetAddress(address);
   let ok = false;
-  if (safeAddress && key && !standalone) {
+  if (safeAddress && key && !standalone && !offlineOnly) {
     try {
       const r = await fetch(`${safeAddress}/v1/ultron/phone`, {
         headers: { 'X-Ultron-Phone': key },
@@ -165,13 +167,13 @@ export async function fetchHistory(limit = 30): Promise<HistoryEntry[]> {
 // uses the phone's own recognizer and text-to-speech.
 
 /** Listen for one sentence. Resolves '' on silence or no match. */
-export async function listenOnce(lang: string): Promise<string> {
-  const r = await invoke<{ text?: string }>('plugin:ultronvoice|listen', { lang });
+export async function listenOnce(lang: string, offline = false): Promise<string> {
+  const r = await invoke<{ text?: string }>('plugin:ultronvoice|listen', { lang, offline });
   return r?.text ?? '';
 }
 
-export async function speakNative(text: string, lang: string, male: boolean, rate: number): Promise<void> {
-  await invoke('plugin:ultronvoice|speak', { text, lang, male, rate });
+export async function speakNative(text: string, lang: string, male: boolean, rate: number, offline = false): Promise<void> {
+  await invoke('plugin:ultronvoice|speak', { text, lang, male, rate, offline });
 }
 
 export function stopNative(): void {

@@ -3,22 +3,26 @@ package com.ultron.phone
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.DownloadManager
-import android.content.ContentValues
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
+import androidx.activity.result.ActivityResult
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.google.ai.edge.litertlm.Backend
@@ -30,16 +34,21 @@ import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.SamplerConfig
 import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
 
 @InvokeArg
 class SaveQrArgs {
@@ -70,6 +79,30 @@ class GemmaArgs {
 }
 
 @InvokeArg
+class LocalAskArgs {
+    var modelId: String = ""
+    var system: String = ""
+    var turns: Array<Turn> = emptyArray()
+    var ask: String = ""
+    var image: String = "" // base64 JPEG
+    var maxTokens: Int = 512
+    var enableThinking: Boolean = false
+    lateinit var onData: Channel
+}
+
+@InvokeArg
+class ModelIdArgs {
+    var id: String = ""
+    var allowMetered: Boolean = false
+}
+
+@InvokeArg
+class ModelSelectArgs {
+    var id: String = ""
+    var contextTokens: Int = ModelCatalog.DEFAULT_CONTEXT_TOKENS
+}
+
+@InvokeArg
 class OpenArgs {
     var page: String = ""
 }
@@ -79,15 +112,19 @@ class VaultArgs {
     var data: String = ""
 }
 
+private data class ImportedModel(
+    val id: String,
+    val name: String,
+    val filename: String,
+    val path: String,
+    val sizeBytes: Long,
+)
+
 /**
- * Ultron's brain on the phone, without the PC.
- * cloud: a chat request to an AI service that refuses calls from web pages (no CORS),
- *   only the ones listed in CLOUDS. Answers line by line.
- * gemma: Google's Gemma, running on this phone (LiteRT-LM). Nothing leaves the phone.
- * gemmawarm: loads it before you ask, so the first answer comes sooner.
- * gemmaget / gemmastatus / gemmadelete: its one-time download, by Android's own
- *   DownloadManager (goes on in the background, resumes), checked before use.
- * open / paste: the key pages in the browser, and the key you copied there.
+ * Ultron's brain on the phone, without the PC:
+ * - Local GGUF models (Qwen3 4B/8B/14B, Gemma 3 12B, imported GGUF) via llama.cpp (CPU arm64-v8a).
+ * - Local Gemma 4 E2B (.litertlm) via LiteRT-LM (text + vision).
+ * - Optional cloud AI relay when online providers are explicitly enabled by the user.
  */
 @TauriPlugin
 class BrainPlugin(private val activity: Activity) : Plugin(activity) {
@@ -95,7 +132,6 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
     @Volatile private var stopNow: () -> Unit = {}
 
     private fun text(channel: Channel, text: String) = channel.send(JSObject().apply { put("text", text) })
-    /** Sent through the channel, not as the command's result: that one may overtake the last words. */
     private fun end(channel: Channel) = channel.send(JSObject().apply { put("end", true) })
 
     // ---------------------------------------------------------------- cloud
@@ -133,81 +169,712 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun aistop(invoke: Invoke) {
+        llamaEngine.cancel()
         stopNow()
         invoke.resolve()
     }
 
-    // ---------------------------------------------------------------- gemma
-    private val prefs = activity.getSharedPreferences("gemma", Context.MODE_PRIVATE)
+    // ---------------------------------------------------------------- local models & engines
+    private val legacyPrefs = activity.getSharedPreferences("gemma", Context.MODE_PRIVATE)
+    private val modelPrefs = activity.getSharedPreferences("local_models", Context.MODE_PRIVATE)
     private val downloads = activity.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-    private val model get() = File(activity.getExternalFilesDir(null), "gemma.litertlm")
-    /** Android may save it as gemma-1.part, after a restart for example: clear them all, or 2.5 GB stays behind. */
-    private fun clearParts() = activity.getExternalFilesDir(null)?.listFiles { f -> f.name.endsWith(".part") }?.forEach { it.delete() }
     private val lock = Any()
-    private var engine: Engine? = null
+
+    // LiteRT-LM (Gemma 4 E2B)
+    private var litertEngine: Engine? = null
+    private var litertCtx: Int = 0
     private var onGpu = false
-    @Volatile private var checking = false
 
-    /**
-     * The graphics chip is faster, but a bad driver can crash the whole app. Each risky step
-     * counts a strike first and clears it when it ends well; after two in a row (crashes, not
-     * just you closing the app once) the processor does the work.
-     */
-    private fun strike() = prefs.edit().putInt(GPU_STRIKES, prefs.getInt(GPU_STRIKES, 0) + 1).commit()
-    private fun clearStrikes() { if (prefs.getInt(GPU_STRIKES, 0) != 0) prefs.edit().putInt(GPU_STRIKES, 0).apply() }
+    // llama.cpp (Qwen3 / Gemma 3 / imported GGUF)
+    private val llamaEngine by lazy { LlamaEngine(activity.applicationContext) }
+    private val checkingIds = ConcurrentHashMap.newKeySet<String>()
 
-    private fun engine(): Engine {
-        engine?.let { return it }
-        fun start(b: Backend) = Engine(
-            EngineConfig(model.path, b, visionBackend = b, maxNumTokens = 4096, cacheDir = activity.cacheDir.path)
-        ).also { it.initialize() }
-        if (prefs.getInt(GPU_STRIKES, 0) < 2) {
-            strike()
-            try {
-                return start(Backend.GPU()).also { engine = it; onGpu = true; clearStrikes() }
-            } catch (_: Throwable) { noGpu() } // no usable graphics chip: the processor below
+    private fun baseDir(): File = activity.getExternalFilesDir(null) ?: activity.filesDir
+    private fun modelsDir(): File = File(baseDir(), "models").apply { mkdirs() }
+    private fun importedDir(): File = File(modelsDir(), "imported").apply { mkdirs() }
+    private fun legacyGemmaFile(): File = File(baseDir(), "gemma.litertlm")
+
+    private fun modelFileFor(spec: LocalModelSpec): File {
+        val primary = File(modelsDir(), spec.filename)
+        if (spec.id == "gemma-4-e2b" && !primary.exists() && legacyGemmaFile().exists()) {
+            return legacyGemmaFile()
         }
-        return start(Backend.CPU()).also { engine = it; onGpu = false }
+        return primary
     }
 
-    private fun noGpu() = prefs.edit().putInt(GPU_STRIKES, 2).commit()
+    private fun partFileFor(spec: LocalModelSpec): File = File(modelsDir(), "${spec.filename}.part")
+
+    private fun clearPartsFor(spec: LocalModelSpec) {
+        modelsDir().listFiles { f ->
+            f.name == "${spec.filename}.part" ||
+                (f.name.startsWith(spec.filename.substringBeforeLast('.')) && f.name.endsWith(".part"))
+        }?.forEach { it.delete() }
+        if (spec.id == "gemma-4-e2b") {
+            baseDir().listFiles { f -> f.name.endsWith(".part") }?.forEach { it.delete() }
+        }
+    }
+
+    private fun readImported(): List<ImportedModel> {
+        val raw = modelPrefs.getString(KEY_IMPORTED, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { idx ->
+                val o = arr.optJSONObject(idx) ?: return@mapNotNull null
+                val path = o.optString("path")
+                if (path.isBlank() || !File(path).exists()) return@mapNotNull null
+                ImportedModel(
+                    id = o.optString("id"),
+                    name = o.optString("name"),
+                    filename = o.optString("filename"),
+                    path = path,
+                    sizeBytes = File(path).length().coerceAtLeast(o.optLong("sizeBytes", 0L)),
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun writeImported(list: List<ImportedModel>) {
+        val arr = JSONArray()
+        for (m in list) {
+            arr.put(
+                JSONObject()
+                    .put("id", m.id)
+                    .put("name", m.name)
+                    .put("filename", m.filename)
+                    .put("path", m.path)
+                    .put("sizeBytes", m.sizeBytes),
+            )
+        }
+        modelPrefs.edit().putString(KEY_IMPORTED, arr.toString()).commit()
+    }
+
+    private fun activeModelId(): String {
+        val saved = modelPrefs.getString(KEY_ACTIVE_MODEL, null)
+        if (!saved.isNullOrBlank()) return saved
+        // Upgrade path: keep existing legacy Gemma 4 download active if already present and nothing else downloaded.
+        if (legacyGemmaFile().exists() || File(modelsDir(), "gemma-4-E2B-it.litertlm").exists()) {
+            return "gemma-4-e2b"
+        }
+        return ModelCatalog.DEFAULT_MODEL_ID
+    }
+
+    private fun contextTokens(): Int =
+        ModelCatalog.normalizeContextTokens(modelPrefs.getInt(KEY_CONTEXT_TOKENS, ModelCatalog.DEFAULT_CONTEXT_TOKENS))
+
+    private fun memInfo(): ActivityManager.MemoryInfo = ActivityManager.MemoryInfo().also {
+        (activity.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(it)
+    }
+
+    /** Always unloads both engines before switching models or context window to avoid double RAM usage. */
+    private fun unloadAllLocked() {
+        runCatching { litertEngine?.close() }
+        litertEngine = null
+        litertCtx = 0
+        runCatching { llamaEngine.unload() }
+    }
+
+    private fun strike() = legacyPrefs.edit().putInt(GPU_STRIKES, legacyPrefs.getInt(GPU_STRIKES, 0) + 1).commit()
+    private fun clearStrikes() {
+        if (legacyPrefs.getInt(GPU_STRIKES, 0) != 0) legacyPrefs.edit().putInt(GPU_STRIKES, 0).apply()
+    }
+    private fun noGpu() = legacyPrefs.edit().putInt(GPU_STRIKES, 2).commit()
+
+    private fun ensureLitertEngineLocked(modelFile: File, maxTokens: Int): Engine {
+        litertEngine?.let {
+            if (litertCtx == maxTokens) return it
+            runCatching { it.close() }
+            litertEngine = null
+        }
+        // Never keep llama.cpp resident alongside LiteRT-LM.
+        runCatching { llamaEngine.unload() }
+        fun start(b: Backend) = Engine(
+            EngineConfig(modelFile.path, b, visionBackend = b, maxNumTokens = maxTokens.coerceAtLeast(2048), cacheDir = activity.cacheDir.path),
+        ).also { it.initialize() }
+        if (legacyPrefs.getInt(GPU_STRIKES, 0) < 2) {
+            strike()
+            try {
+                return start(Backend.GPU()).also {
+                    litertEngine = it
+                    litertCtx = maxTokens
+                    onGpu = true
+                    clearStrikes()
+                }
+            } catch (_: Throwable) {
+                noGpu()
+            }
+        }
+        return start(Backend.CPU()).also {
+            litertEngine = it
+            litertCtx = maxTokens
+            onGpu = false
+        }
+    }
+
+    private fun downloadIdKey(id: String) = "dl_id_$id"
+    private fun failedKey(id: String) = "dl_err_$id"
+
+    private fun verifyPresetDownload(spec: LocalModelSpec, downloadedFile: File) {
+        if (!checkingIds.add(spec.id)) return
+        work.execute {
+            try {
+                val sha = MessageDigest.getInstance("SHA-256")
+                downloadedFile.inputStream().use { f ->
+                    val buf = ByteArray(1 shl 20)
+                    while (true) {
+                        val n = f.read(buf)
+                        if (n < 0) break
+                        sha.update(buf, 0, n)
+                    }
+                }
+                val digest = sha.digest().joinToString("") { "%02x".format(it) }
+                val target = File(modelsDir(), spec.filename)
+                if (digest == spec.sha256) {
+                    if (target.exists()) target.delete()
+                    val moved = downloadedFile.renameTo(target) || runCatching {
+                        downloadedFile.copyTo(target, overwrite = true)
+                        downloadedFile.delete()
+                        true
+                    }.getOrDefault(false)
+                    if (moved) {
+                        modelPrefs.edit().remove(failedKey(spec.id)).commit()
+                    } else {
+                        modelPrefs.edit().putString(failedKey(spec.id), "Could not save verified model file.").commit()
+                    }
+                } else {
+                    downloadedFile.delete()
+                    modelPrefs.edit().putString(failedKey(spec.id), "Checksum mismatch. Please download again.").commit()
+                }
+            } catch (e: Exception) {
+                Log.w("Ultron", "Verify ${spec.id}", e)
+                modelPrefs.edit().putString(failedKey(spec.id), "Verification failed: ${e.message ?: "IO error"}").commit()
+            } finally {
+                val dlId = modelPrefs.getLong(downloadIdKey(spec.id), -1L)
+                if (dlId >= 0) {
+                    downloads.remove(dlId)
+                    modelPrefs.edit().remove(downloadIdKey(spec.id)).commit()
+                }
+                checkingIds.remove(spec.id)
+            }
+        }
+    }
+
+    private fun presetState(spec: LocalModelSpec, mem: ActivityManager.MemoryInfo, ctx: Int): JSObject {
+        val file = modelFileFor(spec)
+        var state = "none"
+        var downloadedBytes = if (file.exists()) file.length() else 0L
+        var progress = if (file.exists()) 1.0 else 0.0
+        var error = modelPrefs.getString(failedKey(spec.id), "") ?: ""
+
+        if (file.exists()) {
+            state = "ready"
+            error = ""
+        } else if (spec.id in checkingIds) {
+            state = "checking"
+            progress = 1.0
+        } else {
+            val dlId = modelPrefs.getLong(downloadIdKey(spec.id), -1L)
+            if (dlId >= 0) {
+                downloads.query(DownloadManager.Query().setFilterById(dlId)).use { q ->
+                    if (q.moveToFirst()) {
+                        val soFar = q.getLong(q.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)).coerceAtLeast(0L)
+                        val total = q.getLong(q.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)).let {
+                            if (it > 0L) it else spec.sizeBytes
+                        }
+                        downloadedBytes = soFar
+                        progress = (soFar.toDouble() / total.coerceAtLeast(1L)).coerceIn(0.0, 1.0)
+                        when (q.getInt(q.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))) {
+                            DownloadManager.STATUS_SUCCESSFUL -> {
+                                val localUri = q.getString(q.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI))
+                                val at = localUri?.let { Uri.parse(it).path }?.let { File(it) }
+                                if (at != null && at.exists()) {
+                                    verifyPresetDownload(spec, at)
+                                    state = "checking"
+                                } else {
+                                    state = "failed"
+                                    error = "Downloaded file could not be opened."
+                                }
+                            }
+                            DownloadManager.STATUS_FAILED -> {
+                                state = "failed"
+                                if (error.isBlank()) error = "Download failed. Check Wi-Fi or storage and try again."
+                            }
+                            DownloadManager.STATUS_PAUSED -> state = "waiting"
+                            else -> state = "loading"
+                        }
+                    } else if (error.isNotBlank()) {
+                        state = "failed"
+                    }
+                }
+            } else if (error.isNotBlank()) {
+                state = "failed"
+            }
+        }
+
+        val risk = ModelCatalog.assessMemory(mem.totalMem, mem.availMem, spec.sizeBytes, ctx)
+        return JSObject().apply {
+            put("id", spec.id)
+            put("name", spec.name)
+            put("family", spec.family)
+            put("quantization", spec.quantization)
+            put("backend", spec.backend.wireName)
+            put("repo", spec.repo)
+            put("filename", spec.filename)
+            put("sizeBytes", spec.sizeBytes)
+            put("downloadedBytes", downloadedBytes)
+            put("progress", progress)
+            put("state", state)
+            put("license", spec.license)
+            put("experimental", spec.experimental)
+            put("isDefault", spec.isDefault)
+            put("supportsVision", spec.supportsVision)
+            put("warning", spec.warning)
+            put("recommendedMinRamGb", spec.recommendedMinRamGb)
+            put("estimatedRamMb", spec.estimatedRamMb)
+            put("memoryRisk", risk.wireName)
+            put("imported", false)
+            put("error", error)
+        }
+    }
+
+    private fun importedState(m: ImportedModel, mem: ActivityManager.MemoryInfo, ctx: Int): JSObject {
+        val risk = ModelCatalog.assessMemory(mem.totalMem, mem.availMem, m.sizeBytes, ctx)
+        return JSObject().apply {
+            put("id", m.id)
+            put("name", m.name)
+            put("family", "GGUF")
+            put("quantization", "Custom")
+            put("backend", ModelBackend.LLAMACPP.wireName)
+            put("repo", "Local file")
+            put("filename", m.filename)
+            put("sizeBytes", m.sizeBytes)
+            put("downloadedBytes", m.sizeBytes)
+            put("progress", 1.0)
+            put("state", "ready")
+            put("license", "User-provided")
+            put("experimental", false)
+            put("isDefault", false)
+            put("supportsVision", false)
+            put("warning", "Imported GGUF model (text-only).")
+            put("recommendedMinRamGb", 6)
+            put("estimatedRamMb", (ModelCatalog.estimateRequiredRamBytes(m.sizeBytes, ctx) / 1_048_576L).toInt())
+            put("memoryRisk", risk.wireName)
+            put("imported", true)
+            put("error", "")
+        }
+    }
 
     @Command
-    fun gemmawarm(invoke: Invoke) {
-        if (model.exists()) work.execute {
-            try { synchronized(lock) { engine() } } catch (e: Throwable) { Log.w("Ultron", "Gemma", e) }
+    fun modelsstate(invoke: Invoke) {
+        val mem = memInfo()
+        val ctx = contextTokens()
+        val activeId = activeModelId()
+        val list = JSArray()
+        for (spec in ModelCatalog.PRESETS) {
+            list.put(presetState(spec, mem, ctx))
+        }
+        for (imp in readImported()) {
+            list.put(importedState(imp, mem, ctx))
+        }
+        val out = JSObject().apply {
+            put("activeModelId", activeId)
+            put("contextTokens", ctx)
+            put("totalRamBytes", mem.totalMem)
+            put("availRamBytes", mem.availMem)
+            put("freeStorageBytes", baseDir().usableSpace)
+            put("lowMemory", mem.totalMem < 5_500_000_000L)
+            put(
+                "hardware",
+                JSObject().apply {
+                    put("abi", Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown")
+                    put("llamaBackend", "CPU (arm64-v8a)")
+                    put("gpuVerified", false)
+                    put(
+                        "gpuNote",
+                        "GGUF models run on CPU (arm64-v8a NEON/KleidiAI). GPU acceleration is not promised without verified device support.",
+                    )
+                },
+            )
+            put("models", list)
+        }
+        invoke.resolve(out)
+    }
+
+    @Command
+    fun modeldownload(invoke: Invoke) {
+        val args = invoke.parseArgs(ModelIdArgs::class.java)
+        val spec = ModelCatalog.byId(args.id) ?: return invoke.reject("Unknown model: ${args.id}")
+        val dir = baseDir()
+        val prevId = modelPrefs.getLong(downloadIdKey(spec.id), -1L)
+        if (prevId >= 0) downloads.remove(prevId)
+        clearPartsFor(spec)
+
+        val needBytes = spec.sizeBytes + 500_000_000L
+        if (dir.usableSpace < needBytes) {
+            val needGb = "%.1f".format(needBytes / 1_000_000_000.0)
+            return invoke.reject("${spec.name} needs $needGb GB of free storage. Free some space and try again.")
+        }
+
+        val req = DownloadManager.Request(Uri.parse(spec.url))
+            .setTitle("${spec.name} for Ultron")
+            .setDestinationInExternalFilesDir(activity, null, "models/${spec.filename}.part")
+            .setAllowedOverMetered(args.allowMetered)
+        val enqueued = downloads.enqueue(req)
+        modelPrefs.edit()
+            .putLong(downloadIdKey(spec.id), enqueued)
+            .remove(failedKey(spec.id))
+            .commit()
+        if (spec.id == "gemma-4-e2b") {
+            legacyPrefs.edit().remove(GPU_STRIKES).remove(FAILED).commit()
         }
         invoke.resolve()
     }
 
     @Command
-    fun gemma(invoke: Invoke) {
-        val args = invoke.parseArgs(GemmaArgs::class.java)
-        if (!model.exists()) return invoke.reject("Gemma is not on this phone yet")
+    fun modelcancel(invoke: Invoke) {
+        val args = invoke.parseArgs(ModelIdArgs::class.java)
+        val spec = ModelCatalog.byId(args.id) ?: return invoke.reject("Unknown model: ${args.id}")
+        work.execute {
+            val dlId = modelPrefs.getLong(downloadIdKey(spec.id), -1L)
+            if (dlId >= 0) downloads.remove(dlId)
+            clearPartsFor(spec)
+            modelPrefs.edit().remove(downloadIdKey(spec.id)).remove(failedKey(spec.id)).commit()
+            invoke.resolve()
+        }
+    }
+
+    @Command
+    fun modelimport(invoke: Invoke) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivityForResult(invoke, intent, "onGgufPicked")
+        } catch (_: Exception) {
+            invoke.reject("Could not open Android's file picker.")
+        }
+    }
+
+    @ActivityCallback
+    private fun onGgufPicked(invoke: Invoke, result: ActivityResult) {
+        if (result.resultCode != Activity.RESULT_OK) return invoke.reject("cancelled")
+        val uri = result.data?.data ?: return invoke.reject("No file selected")
+        work.execute {
+            val cr = activity.contentResolver
+            var displayName = "model.gguf"
+            var reportedSize = -1L
+            cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) displayName = c.getString(nameIdx) ?: displayName
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) reportedSize = c.getLong(sizeIdx)
+                }
+            }
+
+            if (reportedSize > 0L && baseDir().usableSpace < reportedSize + 300_000_000L) {
+                return@execute invoke.reject("Not enough free storage to import this GGUF model.")
+            }
+
+            val id = "import-${UUID.randomUUID().toString().take(8)}"
+            val cleanFile = ModelCatalog.sanitizeImportedName(displayName)
+            val dest = File(importedDir(), "${id}_$cleanFile")
+            try {
+                cr.openInputStream(uri)?.use { input ->
+                    val header = ByteArray(4)
+                    var readHeader = 0
+                    while (readHeader < 4) {
+                        val n = input.read(header, readHeader, 4 - readHeader)
+                        if (n < 0) break
+                        readHeader += n
+                    }
+                    if (readHeader < 4 || !ModelCatalog.isGgufMagic(header)) {
+                        return@execute invoke.reject("The selected file is not a valid GGUF model.")
+                    }
+                    FileOutputStream(dest).use { out ->
+                        out.write(header, 0, readHeader)
+                        val buf = ByteArray(1 shl 20)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                } ?: return@execute invoke.reject("Could not read the selected file.")
+
+                val size = dest.length()
+                val label = cleanFile.removeSuffix(".gguf").removeSuffix(".GGUF")
+                val entry = ImportedModel(id = id, name = label, filename = cleanFile, path = dest.path, sizeBytes = size)
+                val updated = readImported() + entry
+                writeImported(updated)
+                invoke.resolve(
+                    JSObject().apply {
+                        put("id", entry.id)
+                        put("name", entry.name)
+                        put("filename", entry.filename)
+                        put("sizeBytes", entry.sizeBytes)
+                    },
+                )
+            } catch (e: Exception) {
+                dest.delete()
+                Log.w("Ultron", "Import GGUF failed", e)
+                invoke.reject("Could not import GGUF file: ${e.message ?: "IO error"}")
+            }
+        }
+    }
+
+    @Command
+    fun modelselect(invoke: Invoke) {
+        val args = invoke.parseArgs(ModelSelectArgs::class.java)
+        val requestedCtx = ModelCatalog.normalizeContextTokens(args.contextTokens)
+        val resolved = resolveModelEntry(args.id) ?: return invoke.reject("Unknown model: ${args.id}")
+        work.execute {
+            synchronized(lock) {
+                unloadAllLocked()
+                modelPrefs.edit()
+                    .putString(KEY_ACTIVE_MODEL, resolved.id)
+                    .putInt(KEY_CONTEXT_TOKENS, requestedCtx)
+                    .commit()
+            }
+            val mem = memInfo()
+            val size = resolved.file.takeIf { it.exists() }?.length() ?: resolved.expectedBytes
+            val risk = ModelCatalog.assessMemory(mem.totalMem, mem.availMem, size, requestedCtx)
+            val warning = when (risk) {
+                MemoryRisk.INSUFFICIENT -> "Insufficient free RAM for ${resolved.name} at $requestedCtx tokens. Close background apps, reduce context to 2,048 tokens, or choose a smaller model."
+                MemoryRisk.TIGHT -> "Memory is tight for ${resolved.name}. Keep context at 2,048 tokens and close heavy apps."
+                MemoryRisk.OK -> ""
+            }
+            invoke.resolve(
+                JSObject().apply {
+                    put("activeModelId", resolved.id)
+                    put("contextTokens", requestedCtx)
+                    put("memoryRisk", risk.wireName)
+                    put("warning", warning)
+                },
+            )
+        }
+    }
+
+    @Command
+    fun modeldelete(invoke: Invoke) {
+        val args = invoke.parseArgs(ModelIdArgs::class.java)
+        work.execute {
+            synchronized(lock) {
+                if (activeModelId() == args.id) {
+                    unloadAllLocked()
+                }
+                val spec = ModelCatalog.byId(args.id)
+                if (spec != null) {
+                    val dlId = modelPrefs.getLong(downloadIdKey(spec.id), -1L)
+                    if (dlId >= 0) downloads.remove(dlId)
+                    clearPartsFor(spec)
+                    modelFileFor(spec).delete()
+                    if (spec.id == "gemma-4-e2b") {
+                        legacyGemmaFile().delete()
+                        legacyPrefs.edit().clear().commit()
+                    }
+                    modelPrefs.edit().remove(downloadIdKey(spec.id)).remove(failedKey(spec.id)).commit()
+                } else {
+                    val all = readImported()
+                    val target = all.firstOrNull { it.id == args.id }
+                    if (target != null) {
+                        File(target.path).delete()
+                        writeImported(all.filterNot { it.id == args.id })
+                    }
+                }
+                if (activeModelId() == args.id) {
+                    modelPrefs.edit().putString(KEY_ACTIVE_MODEL, ModelCatalog.DEFAULT_MODEL_ID).commit()
+                }
+            }
+            invoke.resolve()
+        }
+    }
+
+    private data class ResolvedModel(
+        val id: String,
+        val name: String,
+        val backend: ModelBackend,
+        val file: File,
+        val expectedBytes: Long,
+        val supportsVision: Boolean,
+    )
+
+    private fun resolveModelEntry(modelId: String): ResolvedModel? {
+        val id = modelId.ifBlank { activeModelId() }
+        ModelCatalog.byId(id)?.let { spec ->
+            return ResolvedModel(spec.id, spec.name, spec.backend, modelFileFor(spec), spec.sizeBytes, spec.supportsVision)
+        }
+        readImported().firstOrNull { it.id == id }?.let { imp ->
+            return ResolvedModel(imp.id, imp.name, ModelBackend.LLAMACPP, File(imp.path), imp.sizeBytes, false)
+        }
+        return null
+    }
+
+    @Command
+    fun localwarm(invoke: Invoke) {
+        val resolved = resolveModelEntry(activeModelId())
+        if (resolved == null || !resolved.file.exists()) {
+            invoke.resolve()
+            return
+        }
+        val ctx = contextTokens()
+        val mem = memInfo()
+        if (ModelCatalog.assessMemory(mem.totalMem, mem.availMem, resolved.file.length(), ctx) == MemoryRisk.INSUFFICIENT) {
+            invoke.resolve()
+            return
+        }
+        work.execute {
+            try {
+                synchronized(lock) {
+                    if (resolved.backend == ModelBackend.LITERTLM) {
+                        ensureLitertEngineLocked(resolved.file, ctx)
+                    } else {
+                        runCatching { litertEngine?.close() }
+                        litertEngine = null
+                        llamaEngine.load(resolved.file.path, ctx)
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w("Ultron", "localwarm ${resolved.id}", t)
+            }
+        }
+        invoke.resolve()
+    }
+
+    @Command
+    fun localask(invoke: Invoke) {
+        val args = invoke.parseArgs(LocalAskArgs::class.java)
+        val resolved = resolveModelEntry(args.modelId)
+            ?: return invoke.reject("No local model selected.")
+        if (!resolved.file.exists()) {
+            return invoke.reject("${resolved.name} is not downloaded on this phone yet.")
+        }
+        if (args.image.isNotEmpty() && !resolved.supportsVision) {
+            return invoke.reject("${resolved.name} does not support image input (no multimodal projector). Switch to Gemma 4 E2B or an online vision model.")
+        }
+        val ctx = contextTokens()
+        val mem = memInfo()
+        val risk = ModelCatalog.assessMemory(mem.totalMem, mem.availMem, resolved.file.length(), ctx)
+        if (risk == MemoryRisk.INSUFFICIENT) {
+            return invoke.reject("Not enough free memory to load ${resolved.name} ($ctx tokens). Close background apps, set context to 2,048 tokens, or choose a smaller model.")
+        }
+
+        if (resolved.backend == ModelBackend.LITERTLM) {
+            runLitertInference(resolved, ctx, args.system, args.turns, args.ask, args.image, args.onData, invoke)
+        } else {
+            runLlamaInference(resolved, ctx, args, invoke)
+        }
+    }
+
+    private fun runLlamaInference(resolved: ResolvedModel, ctx: Int, args: LocalAskArgs, invoke: Invoke) {
+        work.execute {
+            var stopped = false
+            stopNow = {
+                stopped = true
+                llamaEngine.cancel()
+            }
+            try {
+                synchronized(lock) {
+                    runCatching { litertEngine?.close() }
+                    litertEngine = null
+                    litertCtx = 0
+
+                    val rc = llamaEngine.load(resolved.file.path, ctx)
+                    if (rc == 2) {
+                        llamaEngine.unload()
+                        return@execute invoke.reject(
+                            "Out of memory loading ${resolved.name} with $ctx context tokens. Close other apps, lower context to 2,048, or pick a smaller model.",
+                        )
+                    }
+                    if (rc != 0) {
+                        llamaEngine.unload()
+                        return@execute invoke.reject("${resolved.name} could not be loaded (unsupported or damaged GGUF file).")
+                    }
+                    if (stopped) return@execute invoke.reject("Stopped")
+
+                    val roles = ArrayList<String>()
+                    val contents = ArrayList<String>()
+                    if (args.system.isNotBlank()) {
+                        roles.add("system")
+                        contents.add(args.system)
+                    }
+                    for (t in args.turns) {
+                        if (t.text.isBlank()) continue
+                        roles.add(if (t.role == "assistant") "assistant" else "user")
+                        contents.add(t.text)
+                    }
+                    roles.add("user")
+                    contents.add(args.ask)
+
+                    val genRc = llamaEngine.generate(
+                        roles.toTypedArray(),
+                        contents.toTypedArray(),
+                        args.maxTokens.coerceIn(64, 1500),
+                        args.enableThinking,
+                    ) { chunk ->
+                        if (chunk.isNotEmpty()) text(args.onData, chunk)
+                    }
+                    if (stopped || genRc == 1) {
+                        return@execute invoke.reject("Stopped")
+                    }
+                    if (genRc == 2) {
+                        llamaEngine.unload()
+                        return@execute invoke.reject("Ran out of memory while generating. Lower context to 2,048 tokens or switch to a smaller model.")
+                    }
+                    if (genRc != 0) {
+                        return@execute invoke.reject("${resolved.name} could not finish the reply.")
+                    }
+                }
+                end(args.onData)
+                invoke.resolve()
+            } catch (_: OutOfMemoryError) {
+                synchronized(lock) { llamaEngine.unload() }
+                invoke.reject("Not enough memory for ${resolved.name}. Close background apps or pick a smaller model.")
+            } catch (t: Throwable) {
+                Log.w("Ultron", "LlamaCpp", t)
+                invoke.reject(if (stopped) "Stopped" else "${resolved.name} couldn't run on this phone right now.")
+            } finally {
+                stopNow = {}
+            }
+        }
+    }
+
+    private fun runLitertInference(
+        resolved: ResolvedModel,
+        ctx: Int,
+        system: String,
+        turns: Array<Turn>,
+        ask: String,
+        image: String,
+        onData: Channel,
+        invoke: Invoke,
+    ) {
         work.execute {
             var stopped = false
             var spoke = false
-            stopNow = { stopped = true } // Stop works while the model is still loading, too
+            stopNow = { stopped = true }
             try {
                 fun reply() = synchronized(lock) {
+                    val eng = ensureLitertEngineLocked(resolved.file, ctx)
                     val chat = ConversationConfig(
-                        systemInstruction = Contents.of(args.system),
-                        initialMessages = args.turns.map { if (it.role == "assistant") Message.model(it.text) else Message.user(it.text) },
+                        systemInstruction = Contents.of(system),
+                        initialMessages = turns.map { if (it.role == "assistant") Message.model(it.text) else Message.user(it.text) },
                         samplerConfig = SamplerConfig(topK = 40, topP = 0.95, temperature = 0.6),
                     )
-                    engine().createConversation(chat).use { c ->
+                    eng.createConversation(chat).use { c ->
                         stopNow = { stopped = true; c.cancelProcess() }
                         if (stopped) throw InterruptedException()
-                        val ask = buildList {
-                            if (args.image.isNotEmpty()) add(Content.ImageBytes(Base64.decode(args.image, Base64.DEFAULT)))
-                            add(Content.Text(args.ask))
+                        val askList = buildList {
+                            if (image.isNotEmpty()) add(Content.ImageBytes(Base64.decode(image, Base64.DEFAULT)))
+                            add(Content.Text(ask))
                         }
                         if (onGpu) strike()
                         runBlocking {
-                            c.sendMessageAsync(Contents.of(ask)).collect {
+                            c.sendMessageAsync(Contents.of(askList)).collect {
                                 if (!spoke && onGpu) clearStrikes()
                                 spoke = true
-                                text(args.onData, it.toString())
+                                text(onData, it.toString())
                             }
                         }
                         stopNow = {}
@@ -217,97 +884,89 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
                     reply()
                 } catch (e: Throwable) {
                     if (stopped || spoke || !onGpu) throw e
-                    // The graphics chip loaded it but can't run it: once more, on the processor.
                     Log.w("Ultron", "Gemma on the graphics chip", e)
-                    synchronized(lock) { noGpu(); engine?.close(); engine = null }
+                    synchronized(lock) { noGpu(); litertEngine?.close(); litertEngine = null }
                     reply()
                 }
-                end(args.onData)
+                end(onData)
                 invoke.resolve()
+            } catch (_: OutOfMemoryError) {
+                synchronized(lock) { unloadAllLocked() }
+                invoke.reject("Not enough memory for ${resolved.name}. Close other apps and try again.")
             } catch (e: Throwable) {
-                if (stopped && onGpu) clearStrikes() // you stopped it, it didn't crash
-                Log.w("Ultron", "Gemma", e) // the engine's own words help nobody on screen
-                invoke.reject(if (stopped) "Stopped" else "Gemma couldn’t run on this phone. Close other apps and try again, or add a free AI key.")
+                if (stopped && onGpu) clearStrikes()
+                Log.w("Ultron", "Gemma", e)
+                invoke.reject(if (stopped) "Stopped" else "${resolved.name} couldn't run on this phone. Close other apps and try again.")
+            } finally {
+                stopNow = {}
             }
         }
+    }
+
+    // Legacy Gemma commands kept compatible
+    @Command
+    fun gemmawarm(invoke: Invoke) {
+        val resolved = resolveModelEntry("gemma-4-e2b")
+        if (resolved != null && resolved.file.exists()) {
+            work.execute {
+                try { synchronized(lock) { ensureLitertEngineLocked(resolved.file, contextTokens()) } }
+                catch (e: Throwable) { Log.w("Ultron", "Gemma", e) }
+            }
+        }
+        invoke.resolve()
+    }
+
+    @Command
+    fun gemma(invoke: Invoke) {
+        val args = invoke.parseArgs(GemmaArgs::class.java)
+        val resolved = resolveModelEntry("gemma-4-e2b")
+        if (resolved == null || !resolved.file.exists()) return invoke.reject("Gemma is not on this phone yet")
+        runLitertInference(resolved, contextTokens(), args.system, args.turns, args.ask, args.image, args.onData, invoke)
     }
 
     @Command
     fun gemmaget(invoke: Invoke) {
-        val dir = activity.getExternalFilesDir(null) ?: return invoke.reject("This phone has no storage for it")
-        downloads.remove(prefs.getLong(ID, -1))
-        clearParts()
-        if (dir.usableSpace < SIZE + 500_000_000) return invoke.reject("Gemma needs 3 GB of free space. Clear some and try again.")
-        val r = DownloadManager.Request(Uri.parse(MODEL_URL))
+        val spec = ModelCatalog.byId("gemma-4-e2b")!!
+        val dir = baseDir()
+        val prevId = modelPrefs.getLong(downloadIdKey(spec.id), -1L)
+        if (prevId >= 0) downloads.remove(prevId)
+        clearPartsFor(spec)
+        if (dir.usableSpace < spec.sizeBytes + 500_000_000L) return invoke.reject("Gemma needs 3 GB of free space. Clear some and try again.")
+        val r = DownloadManager.Request(Uri.parse(spec.url))
             .setTitle("Gemma for Ultron")
-            .setDestinationInExternalFilesDir(activity, null, "gemma.part")
-            .setAllowedOverMetered(false) // 2.5 GB: not on mobile data
-        prefs.edit().putLong(ID, downloads.enqueue(r)).remove(GPU_STRIKES).remove(FAILED).commit()
+            .setDestinationInExternalFilesDir(activity, null, "models/${spec.filename}.part")
+            .setAllowedOverMetered(false)
+        val dlId = downloads.enqueue(r)
+        modelPrefs.edit().putLong(downloadIdKey(spec.id), dlId).remove(failedKey(spec.id)).commit()
+        legacyPrefs.edit().putLong(ID, dlId).remove(GPU_STRIKES).remove(FAILED).commit()
         invoke.resolve()
     }
 
-    /** The setup screen asks this once a second while it shows. */
     @Command
     fun gemmastatus(invoke: Invoke) {
-        val out = JSObject()
-        val ram = ActivityManager.MemoryInfo().also {
-            (activity.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(it)
-        }.totalMem
-        out.put("lowMemory", ram < 5_500_000_000) // phones sold as "6 GB" report a little less
-        out.put("done", 0)
-        out.put("state", when {
-            model.exists() -> "ready"
-            checking -> "checking"
-            else -> downloads.query(DownloadManager.Query().setFilterById(prefs.getLong(ID, -1))).use { q ->
-                fun num(column: String) = q.getLong(q.getColumnIndexOrThrow(column))
-                if (!q.moveToFirst()) return@use if (prefs.getBoolean(FAILED, false)) "failed" else "none"
-                out.put("done", num(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR).toDouble() / SIZE)
-                when (num(DownloadManager.COLUMN_STATUS).toInt()) {
-                    DownloadManager.STATUS_SUCCESSFUL -> {
-                        val at = Uri.parse(q.getString(q.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI))).path!!
-                        check(File(at))
-                        "checking"
-                    }
-                    DownloadManager.STATUS_FAILED -> "failed"
-                    DownloadManager.STATUS_PAUSED -> "waiting"
-                    else -> "loading"
-                }
-            }
-        })
-        invoke.resolve(out)
-    }
-
-    /** Only the exact file Google published is ever loaded. */
-    private fun check(part: File) {
-        checking = true
-        work.execute {
-            try {
-                val sha = MessageDigest.getInstance("SHA-256")
-                part.inputStream().use { f ->
-                    val buf = ByteArray(1 shl 20)
-                    while (true) { val n = f.read(buf); if (n < 0) break; sha.update(buf, 0, n) }
-                }
-                val ok = sha.digest().joinToString("") { "%02x".format(it) } == SHA256 && part.renameTo(model)
-                if (!ok) prefs.edit().putBoolean(FAILED, true).commit()
-            } catch (_: Exception) {
-                prefs.edit().putBoolean(FAILED, true).commit()
-            } finally {
-                downloads.remove(prefs.getLong(ID, -1)) // forgets the download; the renamed file stays
-                checking = false
-            }
+        val spec = ModelCatalog.byId("gemma-4-e2b")!!
+        val st = presetState(spec, memInfo(), contextTokens())
+        val out = JSObject().apply {
+            put("lowMemory", memInfo().totalMem < 5_500_000_000L)
+            put("done", st.optDouble("progress", 0.0))
+            put("state", st.optString("state", "none"))
         }
+        invoke.resolve(out)
     }
 
     @Command
     fun gemmadelete(invoke: Invoke) {
+        val spec = ModelCatalog.byId("gemma-4-e2b")!!
         work.execute {
             synchronized(lock) {
-                engine?.close()
-                engine = null
-                downloads.remove(prefs.getLong(ID, -1))
-                clearParts()
-                model.delete()
-                prefs.edit().clear().commit()
+                unloadAllLocked()
+                val dlId = modelPrefs.getLong(downloadIdKey(spec.id), -1L)
+                if (dlId >= 0) downloads.remove(dlId)
+                clearPartsFor(spec)
+                modelFileFor(spec).delete()
+                legacyGemmaFile().delete()
+                legacyPrefs.edit().clear().commit()
+                modelPrefs.edit().remove(downloadIdKey(spec.id)).remove(failedKey(spec.id)).commit()
             }
             invoke.resolve()
         }
@@ -325,7 +984,6 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    /** The support QR code, into your gallery: UPI apps can read it there. Needs no permission from Android 10 on. */
     @Command
     fun saveqr(invoke: Invoke) {
         val png = Base64.decode(invoke.parseArgs(SaveQrArgs::class.java).png, Base64.DEFAULT)
@@ -344,13 +1002,12 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.resolve()
             } catch (e: Exception) {
                 Log.w("Ultron", "Saving the QR code", e)
-                file?.let { gallery.delete(it, null, null) } // no empty picture in the gallery
+                file?.let { gallery.delete(it, null, null) }
                 invoke.reject("I couldn't save it. Take a screenshot instead.")
             }
         }
     }
 
-    /** Only when you tap Paste (Android shows its own notice too). */
     @Command
     fun paste(invoke: Invoke) {
         activity.runOnUiThread {
@@ -374,7 +1031,7 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256)
-                .build()
+                .build(),
         )
         return gen.generateKey()
     }
@@ -433,8 +1090,13 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     override fun onDestroy() {
-        if (onGpu) clearStrikes() // closed, not crashed
-        work.execute { synchronized(lock) { engine?.close(); engine = null } }
+        if (onGpu) clearStrikes()
+        work.execute {
+            synchronized(lock) {
+                unloadAllLocked()
+                runCatching { llamaEngine.shutdown() }
+            }
+        }
         super.onDestroy()
     }
 
@@ -452,13 +1114,12 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
             "privacy" to "https://github.com/codeWithNitish01/OpenUltron#privacy",
             "credits" to "https://github.com/codeWithNitish01/OpenUltron/blob/main/android/CREDITS.md",
         )
-        // Gemma 4 E2B (Apache 2.0), text and pictures, pinned to one published version.
-        const val MODEL_URL = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/c6a1202a829ddd234650c1adaebfa7215c935c8b/gemma-4-E2B-it.litertlm"
-        const val SIZE = 2_481_831_936L
-        const val SHA256 = "3bbd6af6e175fec302cf1a0ebbbf13a0dd15a446215e20abec980042d9f27415"
         const val ID = "download"
         const val FAILED = "failed"
         const val GPU_STRIKES = "gpu_strikes"
+        const val KEY_ACTIVE_MODEL = "active_model"
+        const val KEY_CONTEXT_TOKENS = "context_tokens"
+        const val KEY_IMPORTED = "imported_models"
         const val VAULT_ALIAS = "com.ultron.phone.vault"
         const val VAULT_IV = "iv"
         const val VAULT_CT = "ct"

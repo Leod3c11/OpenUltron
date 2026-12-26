@@ -73,20 +73,20 @@ export type Want = { kind: 'weather' | 'news' | 'web'; query: string };
 
 /** What has to be looked up for this question, or null when the AI can answer from what it knows. */
 export function wants(said: string): Want | null {
-  const text = said.trim().replace(/^(?:(?:hey|ok|okay)\s+)?(?:ultron[\s,.!]+)?(?:(?:please|can you|could you)\s+)*/i, '').replace(/[\s.!?]+$/, '');
-  if (/\b(?:weather|forecast|temperature outside)\b|\b(?:will it|is it going to|is it) rain(?:ing)?\b|मौसम/iu.test(text)) {
-    const place = text.match(/\b(?:in|for|at) (?!(?:the )?(?:morning|evening|afternoon|weekend|next|today|tomorrow|tonight)\b)([\p{L}\p{M} .'-]{2,50}?)(?= (?:today|tomorrow|tonight|now|right now|this|next|on)\b|$)/iu);
+  const text = said.trim().replace(/^(?:(?:hey|ok|okay|oi|ol[áa])\s+)?(?:ultron[\s,.!]+)?(?:(?:please|por favor|can you|could you)\s+)*/i, '').replace(/[\s.!?]+$/, '');
+  if (/\b(?:weather|forecast|temperature outside|previs[ãa]o do tempo|clima|temperatura lá fora)\b|\b(?:will it|is it going to|is it|vai) (?:rain(?:ing)?|chover)\b|मौसम/iu.test(text)) {
+    const place = text.match(/\b(?:in|for|at|em|para|no|na) (?!(?:the |a |o )?(?:morning|evening|afternoon|weekend|next|today|tomorrow|tonight|manh[ãa]|tarde|noite|hoje|amanh[ãa])\b)([\p{L}\p{M} .'-]{2,50}?)(?= (?:today|tomorrow|tonight|now|right now|this|next|on|hoje|amanh[ãa]|agora)\b|$)/iu);
     return { kind: 'weather', query: place ? place[1].trim() : '' };
   }
-  let m = text.match(/\b(?:news|headlines)\b(?: (?:about|on|from|of|in|for) (.{2,80}))?/i);
+  let m = text.match(/\b(?:news|headlines|not[íi]cias|manchetes)\b(?: (?:about|on|from|of|in|for|sobre|de|do|da) (.{2,80}))?/i);
   if (m) {
-    const topic = (m[1] ?? text.match(/(?:latest|today'?s?|the) (.{2,40}?) (?:news|headlines)$/i)?.[1] ?? '').replace(/^(?:today|the world)$/i, '');
-    return { kind: 'news', query: topic.replace(/^(?:latest|top|today'?s?)$/i, '').trim() };
+    const topic = (m[1] ?? text.match(/(?:latest|today'?s?|the|últimas) (.{2,40}?) (?:news|headlines|not[íi]cias)$/i)?.[1] ?? '').replace(/^(?:today|the world|de hoje|do mundo)$/i, '');
+    return { kind: 'news', query: topic.replace(/^(?:latest|top|today'?s?|últimas|principais)$/i, '').trim() };
   }
-  m = text.match(/^(?:(?:search|look)(?: up)?(?: (?:the )?(?:web|internet|online))?(?: for)?|google|look up) (?!(?:my|in|on|at)\b)(.{2,150}?)(?: (?:and|then) tell me.*)?$/i);
+  m = text.match(/^(?:(?:search|look)(?: up)?(?: (?:the )?(?:web|internet|online))?(?: for)?|google|look up|pesquis(?:ar|e)(?: na internet| online)?(?: por| sobre)?|buscar na internet(?: por)?) (?!(?:my|in|on|at|meu|minha)\b)(.{2,150}?)(?: (?:and|then|e) (?:tell me|me diga).*)?$/i);
   if (m) return { kind: 'web', query: m[1] };
   // Things that change: what the AI learned long ago would be wrong.
-  if (words(text).length >= 3 && /\b(?:latest|currently|current (?:price|president|prime minister|ceo|champion|version|score)|right now|today'?s|price of|who won|live score|score of|release date|stock price|exchange rate)\b/i.test(text) && !/\b(?:my|your|you)\b/i.test(text))
+  if (words(text).length >= 3 && /\b(?:latest|currently|current (?:price|president|prime minister|ceo|champion|version|score)|right now|today'?s|price of|who won|live score|score of|release date|stock price|exchange rate|cota[çc][ãa]o|pre[çc]o atual|quem ganhou)\b/i.test(text) && !/\b(?:my|your|you|meu|minha|seu|sua|voc[êe])\b/i.test(text))
     return { kind: 'web', query: text };
   return null;
 }

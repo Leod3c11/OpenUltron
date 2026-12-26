@@ -131,3 +131,12 @@ learning.db
 minion_logs/
 *.oj-debug.json
 oj-debug.*.json
+
+# Android llama.cpp source checkout (fetched by android/scripts/setup-llama.sh)
+android/third_party/llama.cpp/
+android/src-tauri/gen/android/tauri.build.gradle.kts
+android/src-tauri/gen/android/app/tauri.build.gradle.kts
+android/src-tauri/gen/android/app/tauri.properties
+android/src-tauri/gen/android/app/src/main/jniLibs/
+android/src-tauri/gen/android/app/src/main/assets/
+

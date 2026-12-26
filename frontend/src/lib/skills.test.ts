@@ -55,6 +55,9 @@ it.each([
   ['search the web for the height of Mount Kenya', { kind: 'web', query: 'the height of Mount Kenya' }],
   ['google best phones 2026', { kind: 'web', query: 'best phones 2026' }],
   ['who won the match yesterday', { kind: 'web', query: 'who won the match yesterday' }],
+  ['como está o clima em São Paulo hoje?', { kind: 'weather', query: 'São Paulo' }],
+  ['últimas notícias sobre tecnologia', { kind: 'news', query: 'tecnologia' }],
+  ['pesquisar na internet sobre Kotlin Multiplatform', { kind: 'web', query: 'Kotlin Multiplatform' }],
 ])('looks up "%s"', (text, want) => expect(wants(text)).toEqual(want));
 
 it.each(['what is the capital of France', 'tell me a joke', 'how are you right now', 'what is your latest version', 'search my photos', 'write a poem about rain'])('answers "%s" without looking it up', (text) => expect(wants(text)).toBeNull());

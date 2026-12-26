@@ -35,6 +35,7 @@ import kotlin.math.roundToInt
 class CommandArgs {
     var action: String = ""
     var text: String = ""
+    var target: String = ""
     var number: Int = -1
     var hour: Int = -1
     var minute: Int = -1
@@ -132,7 +133,37 @@ class CommandPlugin(private val activity: Activity) : Plugin(activity) {
         // The dialer opens with the number: you press call.
         "call" -> if (!Regex("""\+?\d{3,15}""").matches(a.text)) null else { go(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", a.text, null))); "Press call when you're ready." }
         "playthis" -> play(a.text.take(100))
+        "whatsapp" -> whatsapp(a.target, a.text)
         else -> null
+    }
+
+    /** Opens WhatsApp with a pre-filled draft after user confirmation (never sends silently). */
+    private fun whatsapp(target: String, message: String): String {
+        val pm = activity.packageManager
+        val pkg = listOf("com.whatsapp", "com.whatsapp.w4b").firstOrNull { pm.getLaunchIntentForPackage(it) != null }
+            ?: return "WhatsApp is not installed on this phone."
+        val text = message.trim()
+        if (text.isEmpty()) return "There is no message text to prepare."
+        val digits = target.replace(Regex("""[^\d+]"""), "")
+        val isPhone = Regex("""^\+?\d{7,15}$""").matches(digits)
+        return try {
+            if (isPhone) {
+                val cleanDigits = digits.removePrefix("+")
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://api.whatsapp.com/send?phone=$cleanDigits&text=${Uri.encode(text)}"))
+                    .setPackage(pkg)
+                go(intent)
+                "Opening WhatsApp with your message ready."
+            } else {
+                val intent = Intent(Intent.ACTION_SEND)
+                    .setType("text/plain")
+                    .putExtra(Intent.EXTRA_TEXT, text)
+                    .setPackage(pkg)
+                go(intent)
+                if (target.isNotBlank()) "Opening WhatsApp. Choose ${target.trim()} to review and send." else "Opening WhatsApp with your draft."
+            }
+        } catch (_: ActivityNotFoundException) {
+            "Could not open WhatsApp on this phone."
+        }
     }
 
     /** Starts a timer. Samsung's clock takes none from other apps: then it sets an alarm, and gives its time. */
@@ -157,9 +188,19 @@ class CommandPlugin(private val activity: Activity) : Plugin(activity) {
         if (want.length < 2) return null
         val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
             .map { it.loadLabel(pm).toString() to it.activityInfo.packageName }
-        val (label, id) = apps.firstOrNull { it.first.lowercase() == want } ?: apps.filter { it.first.lowercase().startsWith("$want ") }.minByOrNull { it.first.length } ?: return null
-        go(pm.getLaunchIntentForPackage(id) ?: return null)
-        return "Opening $label."
+        val candidates = buildList {
+            add(want)
+            APP_ALIASES[want]?.let { addAll(it) }
+        }
+        for (q in candidates) {
+            val hit = apps.firstOrNull { it.first.lowercase() == q }
+                ?: apps.filter { it.first.lowercase().startsWith("$q ") }.minByOrNull { it.first.length }
+            if (hit != null) {
+                go(pm.getLaunchIntentForPackage(hit.second) ?: return null)
+                return "Opening ${hit.first}."
+            }
+        }
+        return null
     }
 
     private fun key(code: Int) {
@@ -208,6 +249,21 @@ class CommandPlugin(private val activity: Activity) : Plugin(activity) {
     companion object {
         private val LOOKUPS = mapOf("web" to "https://html.duckduckgo.com/html/?q=", "news" to "https://news.google.com/rss/search?q=")
         private const val SILENT = "Nothing is playing."
+        private val APP_ALIASES = mapOf(
+            "calculadora" to listOf("calculator"),
+            "calculator" to listOf("calculadora"),
+            "relogio" to listOf("clock"),
+            "relógio" to listOf("clock"),
+            "clock" to listOf("relógio", "relogio"),
+            "camera" to listOf("câmera", "camera"),
+            "câmera" to listOf("camera"),
+            "configuracoes" to listOf("settings", "configurações"),
+            "configurações" to listOf("settings"),
+            "galeria" to listOf("gallery", "photos", "fotos"),
+            "mensagens" to listOf("messages"),
+            "telefone" to listOf("phone"),
+            "contatos" to listOf("contacts"),
+        )
         private val PAGES = mapOf(
             "main" to Settings.ACTION_SETTINGS, "wifi" to Settings.ACTION_WIFI_SETTINGS, "bluetooth" to Settings.ACTION_BLUETOOTH_SETTINGS,
             "display" to Settings.ACTION_DISPLAY_SETTINGS, "sound" to Settings.ACTION_SOUND_SETTINGS, "battery" to Intent.ACTION_POWER_USAGE_SUMMARY,

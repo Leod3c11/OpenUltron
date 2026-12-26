@@ -22,13 +22,14 @@ import { UpdateSheet, useUpdate } from '../components/PhoneUpdate';
 import { LinkQr, PhoneScan } from '../components/PhoneLink';
 import { PhoneSetup, type SetupStep } from '../components/PhoneSetup';
 import { Tip } from '../components/Tip';
-import { answer, cloudNames, errorText, forgetPcKeys, gemmaState, pcKeys, routes as phoneRoutes, saveQr, warmGemma, why } from '../lib/brain';
+import { activeLocalModel, answer, cloudNames, errorText, forgetPcKeys, localModelsState, pcKeys, routes as phoneRoutes, saveQr, warmLocalModel, why } from '../lib/brain';
 import { hydrateVault } from '../lib/vault';
 import { parseCommand, runCommand } from '../lib/commands';
+import { executeConfirmedAction, extractModelActionProposal, interpretConfirmationReply, parseWhatsAppIntent, type PendingAction } from '../lib/assistant';
 import { routineCommand } from '../lib/routines';
 import { fly, pilotState } from '../lib/pilot';
 import { lessons, parseTask, runTask } from '../lib/teach';
-import { facts, HANDS_NOTE, HANDS_SAID, memoryCommand, memoryNote, recitesHands } from '../lib/skills';
+import { facts, HANDS_NOTE, HANDS_SAID, memoryCommand, memoryNote, recitesHands, wants } from '../lib/skills';
 import { PhoneVision } from '../components/PhoneVision';
 import { IN_APP, VisionMode, visionFrame } from '../components/VisionMode';
 import { OrbParams, demoFrame, resolveOrbState, splitStatusFrames, type BrainErrorDetail, type Effort, type OrbEvent, type OrbState } from '../lib/orbStates';
@@ -294,7 +295,13 @@ export function UltronPage() {
   const [setup, setSetup] = useState<SetupStep | null>(() =>
     onPhone() && !localStorage.getItem('ultron.setup') && !loadLink().address && !cloudNames(loadLink()).length ? 'start' : null,
   );
-  const [local, setLocal] = useState(false); // Gemma, on this phone, is answering
+  const [local, setLocal] = useState(false); // local on-device model is answering
+  const [pendingAction, setPendingActionState] = useState<PendingAction | null>(null);
+  const pendingActionRef = useRef<PendingAction | null>(null);
+  const setPendingAction = (action: PendingAction | null) => {
+    pendingActionRef.current = action;
+    setPendingActionState(action);
+  };
   const closeSetup = () => (localStorage.setItem('ultron.setup', '1'), setSetup(null));
   // A thank-you note each time Ultron starts (a new window); one click closes it.
   const [upiSaid, setUpiSaid] = useState('');
@@ -915,7 +922,7 @@ export function UltronPage() {
       // Android: the phone's recognizer, one sentence at a time, while the mic is on.
       if (!phoneEarsRef.current) return go('idle');
       go('listening');
-      void listenOnce(settingsRef.current.lang).then(
+      void listenOnce(settingsRef.current.lang, loadLink().offlineOnly).then(
         (said) => {
           if (!phoneEarsRef.current || phaseRef.current !== 'listening') return;
           if (!said) return resumeRef.current();
@@ -971,7 +978,7 @@ export function UltronPage() {
         // Hindi needs a Hindi voice: an English one mangles it
         const hindi = isHindi(text);
         // Android's WebView has no speechSynthesis: the phone's own voice instead.
-        if (onPhone()) return void speakNative(text, hindi ? 'hi-IN' : s.lang, isMaleVoice(s.kokoroVoice), s.rate).catch(() => undefined).then(resolve);
+        if (onPhone()) return void speakNative(text, hindi ? 'hi-IN' : s.lang, isMaleVoice(s.kokoroVoice), s.rate, loadLink().offlineOnly).catch(() => undefined).then(resolve);
         const u = new SpeechSynthesisUtterance(text);
         const v = hindi ? speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN') : pickBrowserVoice(s.browserVoice);
         if (v) u.voice = v;
@@ -1021,6 +1028,32 @@ export function UltronPage() {
       say({ role: 'user', text });
       if (LEARN_VOICE.test(text)) setTour(VOICE);
 
+      if (onPhone() && pendingActionRef.current) {
+        const reply = interpretConfirmationReply(text);
+        if (reply === 'confirm') {
+          const action = pendingActionRef.current;
+          setPendingAction(null);
+          const result = await executeConfirmedAction(action);
+          if (runId !== runIdRef.current) return;
+          say({ role: 'ultron', text: result });
+          go('speaking');
+          await playBrowser(result, runId);
+          if (runId !== runIdRef.current) return;
+          abortRef.current = null;
+          return resume();
+        }
+        if (reply === 'cancel') {
+          setPendingAction(null);
+          const cancelled = 'Ação cancelada.';
+          say({ role: 'ultron', text: cancelled });
+          go('speaking');
+          await playBrowser(cancelled, runId);
+          if (runId !== runIdRef.current) return;
+          abortRef.current = null;
+          return resume();
+        }
+      }
+
       const view = onPhone() ? cameraCommand(text, camRef.current) : null;
       if (view) {
         setVision(view !== 'off');
@@ -1063,7 +1096,29 @@ export function UltronPage() {
         abortRef.current = null;
         return resume();
       }
+      const waIntent = onPhone() ? parseWhatsAppIntent(text) : null;
+      if (waIntent) {
+        setPendingAction(waIntent);
+        const prompt = waIntent.target
+          ? `Preparei a mensagem no WhatsApp para ${waIntent.target}: "${waIntent.message}". Deseja confirmar a abertura do WhatsApp?`
+          : `Preparei o rascunho no WhatsApp: "${waIntent.message}". Deseja confirmar a abertura do WhatsApp?`;
+        say({ role: 'ultron', text: prompt });
+        go('speaking');
+        await playBrowser(prompt, runId);
+        if (runId !== runIdRef.current) return;
+        abortRef.current = null;
+        return resume();
+      }
       if (onPhone() && flyingRef.current) {
+        if (loadLink().offlineOnly) {
+          const msg = 'O modo Pilot precisa de internet e modelos online, e o modo offline está ativado.';
+          say({ role: 'ultron', text: msg });
+          go('speaking');
+          await playBrowser(msg, runId);
+          if (runId !== runIdRef.current) return;
+          abortRef.current = null;
+          return resume();
+        }
         const said = await fly(text, loadLink(), abort.signal);
         if (runId !== runIdRef.current) return;
         say({ role: 'ultron', text: said });
@@ -1094,8 +1149,17 @@ export function UltronPage() {
         { role: 'user', content: 'Who are you, and are you Nemotron or made by NVIDIA?' },
         { role: 'assistant', content: `I am Ultron, ${s.callMe || 'sir'}, an Artificial Intelligence created by your creator.` },
       ];
-      // Away from the PC the phone looks things up itself; linked, the PC's brain does.
-      const looked = onPhone() && !isSynced() ? (visionRef.current ? '' : HANDS_NOTE) + memoryNote() + (await facts(text, abort.signal)) : '';
+      const linkCfg = loadLink();
+      // Away from the PC the phone looks things up itself, unless Offline Mode is enabled.
+      const onlineFacts =
+        onPhone() && !isSynced()
+          ? linkCfg.offlineOnly
+            ? wants(text)
+              ? ' The phone is currently in strict Offline Mode: do not attempt web, weather, or news lookups, and explain briefly that online information requires turning off Offline Mode.'
+              : ''
+            : await facts(text, abort.signal)
+          : '';
+      const looked = onPhone() && !isSynced() ? (visionRef.current ? '' : HANDS_NOTE) + memoryNote() + onlineFacts : '';
       if (runId !== runIdRef.current) return;
       const language = replyIn(text, s.lang);
       const messages = [{ role: 'system', content: systemPrompt(s) + looked + language }, ...persona, ...historyRef.current.slice(-HISTORY_LIMIT)];
@@ -1157,13 +1221,39 @@ export function UltronPage() {
               ['/v1/chat/completions', { ...body, model: LOCAL_MODEL }, authHeaders()],
             ];
 
+      const localSnap = isSynced() ? null : await localModelsState();
+      const activeModel = activeLocalModel(localSnap);
+      if (image && onPhone() && !isSynced() && activeModel && !activeModel.supportsVision && (linkCfg.offlineOnly || !cloudNames(linkCfg).length)) {
+        const noVision = `O modelo local ativo (${activeModel.name}) não possui suporte visual/projetor para imagens. Para usar a câmera offline, troque para o Gemma 4 E2B em Modelos locais.`;
+        historyRef.current.pop();
+        say({ role: 'ultron', text: noVision });
+        go('speaking');
+        await playBrowser(noVision, runId);
+        if (runId !== runIdRef.current) return;
+        abortRef.current = null;
+        return resume();
+      }
       const alone = isSynced()
         ? []
-        : phoneRoutes(loadLink(), pcKeys(), messages, image, (await gemmaState()).state === 'ready', { temperature: body.temperature, max_tokens: body.max_tokens });
+        : phoneRoutes(
+            linkCfg,
+            pcKeys(),
+            messages,
+            image,
+            activeModel
+              ? { id: activeModel.id, name: activeModel.name, supportsVision: activeModel.supportsVision, maxTokens: 512 }
+              : false,
+            { temperature: body.temperature, max_tokens: body.max_tokens },
+          );
       if (runId !== runIdRef.current) return;
       if (!isSynced() && !alone.length) {
         historyRef.current.pop();
-        say({ role: 'system', text: 'I need a brain first: link your PC, add a free AI key, or use Gemma on this phone.' });
+        say({
+          role: 'system',
+          text: linkCfg.offlineOnly
+            ? 'Modo offline ativo: baixe ou importe um modelo local em Configurações → Modelos locais.'
+            : 'I need a brain first: link your PC, add a free AI key, or use a local model on this phone.',
+        });
         setSetup('start');
         abortRef.current = null;
         return resume();
@@ -1302,6 +1392,15 @@ export function UltronPage() {
         if (!isSynced()) setLog((l) => l.slice(0, -1)); // standalone: keep the note saying why
         else setLog((l) => [...l.slice(0, -2), { role: 'system', text: `Ignored “${text}” (my own voice).` }]);
       }
+      if (full && onPhone()) {
+        const { cleanReply, proposal } = extractModelActionProposal(full);
+        if (proposal) {
+          full = cleanReply;
+          pending = cleanReply.includes(pending.trim()) ? pending : cleanReply;
+          setPendingAction(proposal);
+          setLog((l) => [...l.slice(0, -1), { role: 'ultron', text: cleanForSpeech(cleanReply, s.creator) }]);
+        }
+      }
       speak(pending);
       await playing;
 
@@ -1310,7 +1409,7 @@ export function UltronPage() {
       orbRef.current.effort = 'easy';
       // History goes back to the cloud, so store it without the creator's name.
       historyRef.current.push({ role: 'assistant', content: cleanForSpeech(full) });
-      if (full) void logTurn(text, cleanForSpeech(full, s.creator)); // PC and phone share it
+      if (full && !loadLink().offlineOnly) void logTurn(text, cleanForSpeech(full, s.creator)); // PC and phone share it when online
       awakeRef.current = Date.now() + FOLLOW_UP_MS;
       markSpoke();
       setAwakeUntil(awakeRef.current);
@@ -1539,14 +1638,14 @@ export function UltronPage() {
     saveLink(l);
     void relink();
   };
-  // Gemma takes a while to load: start that now if it is the one that will answer.
+  // Local models take a moment to load: warm the active one when it is likely to answer.
   useEffect(() => {
     if (link !== 'standalone' || setup) return;
-    const warm = () => void warmGemma(loadLink());
+    const warm = () => void warmLocalModel(loadLink());
     warm();
     window.addEventListener('offline', warm);
     return () => window.removeEventListener('offline', warm);
-  }, [link, setup]);
+  }, [link, setup, phoneLink.offlineOnly, phoneLink.gemmaFirst]);
   const quiet = phase === 'idle' && !flying && !(pilotCard || support || vision || sheet || showSettings || scan || setup);
   const [news, setNews] = useState<Notes | null>(null); // once after an update
   const updates = useUpdate(quiet && !news);
@@ -1806,7 +1905,7 @@ export function UltronPage() {
           }}
         />
       )}
-      {headKept.current && (
+      {headKept.current && !(onPhone() && phoneLink.offlineOnly) && (
         <div className="jv-humanoid" style={covered || look !== 'humanoid' ? { display: 'none' } : shown !== look ? { opacity: 0 } : undefined} aria-hidden>
           <iframe ref={humanoidRef} src={`${humanoidOrigin}/sentinel/index.html`} title="Ultron humanoid" tabIndex={-1}
             // its own opaque origin: code it loads from the CDN can never call Ultron's API
@@ -1828,6 +1927,7 @@ export function UltronPage() {
         <PhoneHud
           phase={phase}
           linked={link === 'synced'}
+          offline={phoneLink.offlineOnly}
           local={local}
           log={log}
           heard={heardLive}
@@ -1836,6 +1936,17 @@ export function UltronPage() {
           vision={vision}
           pilot={flying}
           pilotCard={pilotCard}
+          pendingAction={pendingAction}
+          onConfirmAction={() => {
+            const action = pendingActionRef.current;
+            if (!action) return;
+            setPendingAction(null);
+            void executeConfirmedAction(action).then((result) => say({ role: 'ultron', text: result }));
+          }}
+          onCancelAction={() => {
+            setPendingAction(null);
+            say({ role: 'ultron', text: 'Ação cancelada.' });
+          }}
           onPilot={tapPilot}
           onPilotCard={(next) => {
             setPilotCard(null);

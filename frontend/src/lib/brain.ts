@@ -14,7 +14,9 @@ export type Provider = 'nvidia' | 'openrouter' | 'google' | 'claude' | 'openai';
 export type Paid = 'claude' | 'openai' | 'other';
 export const FREE: Provider[] = ['nvidia', 'openrouter', 'google'];
 export type AiKeys = VaultPcKeys;
-export type Route = { name: string; url: string; key: string; body: Record<string, unknown> } | { name: 'Gemma' };
+export type Route =
+  | { name: string; url: string; key: string; body: Record<string, unknown> }
+  | { name: 'Gemma'; modelId?: string; label?: string; supportsVision?: boolean; maxTokens?: number };
 
 // Checked 2026-12-21. The free ones are tried in this order. `sees`: the ones for pictures.
 // reasoning_effort none: answer now instead of thinking silently first.
@@ -113,11 +115,31 @@ export function keyOwner(key: string): Provider | null {
   return /^nvapi-\S{20,}$/.test(k) ? 'nvidia' : /^sk-or-\S{20,}$/.test(k) ? 'openrouter' : /^(AQ\.|AIza)\S{20,}$/.test(k) ? 'google' : null;
 }
 
-/** Names of the clouds the phone can use now. */
-export const cloudNames = (link: PhoneLink, pc: AiKeys = pcKeys()): string[] => [...new Set(routes(link, pc, [], null, false).map((r) => r.name))];
+/** Names of the clouds the phone can use now. Empty in offlineOnly mode. */
+export const cloudNames = (link: PhoneLink, pc: AiKeys = pcKeys()): string[] =>
+  link.offlineOnly ? [] : [...new Set(routes(link, pc, [], null, false).map((r) => r.name))];
 
-/** Everything that may answer, in the order to try it. Your own key wins over the PC's. Never a paid AI you didn't switch on. */
-export function routes(link: PhoneLink, pc: AiKeys, messages: Msg[], image: string | null, gemma: boolean, extra: object = {}, pilot = false): Route[] {
+/** Everything that may answer, in the order to try it. In offlineOnly mode, never routes to cloud providers. */
+export function routes(
+  link: PhoneLink,
+  pc: AiKeys,
+  messages: Msg[],
+  image: string | null,
+  gemma: boolean | { id?: string; name?: string; supportsVision?: boolean; maxTokens?: number },
+  extra: object = {},
+  pilot = false,
+): Route[] {
+  const hasLocal = typeof gemma === 'boolean' ? gemma : !!gemma;
+  const localRoute: Route | null = hasLocal
+    ? {
+        name: 'Gemma',
+        ...(typeof gemma === 'object'
+          ? { modelId: gemma.id, label: gemma.name, supportsVision: gemma.supportsVision, maxTokens: gemma.maxTokens }
+          : {}),
+      }
+    : null;
+  if (link.offlineOnly) return localRoute ? [localRoute] : [];
+
   const cloud: Route[] = [];
   const add = (name: string, o: Other, more: object = {}) => {
     const body: Record<string, unknown> = { ...extra, ...more, model: o.model, messages: withImage(messages, image) };
@@ -139,8 +161,8 @@ export function routes(link: PhoneLink, pc: AiKeys, messages: Msg[], image: stri
     const models = (pilot && CLOUDS[p].drives) || (image ? CLOUDS[p].sees : CLOUDS[p].text);
     if (key) for (const model of models) add(CLOUDS[p].name, { base: CLOUDS[p].base, key, model }, CLOUDS[p].more);
   }
-  if (!gemma) return cloud;
-  return link.gemmaFirst ? [{ name: 'Gemma' }, ...cloud] : [...cloud, { name: 'Gemma' }];
+  if (!localRoute) return cloud;
+  return link.gemmaFirst ? [localRoute, ...cloud] : [...cloud, localRoute];
 }
 
 // --------------------------------------------------------------------- asking
@@ -208,7 +230,7 @@ async function* web(url: string, key: string, body: string, signal: AbortSignal)
   }
 }
 
-/** Gemma's request: the rules, the talk so far (its memory is small: the last 8 lines), the question. */
+/** Local model request: the rules, the talk so far (last 8 turns), and the question. */
 export function gemmaArgs(messages: Msg[], image: string | null) {
   const talk = messages.filter((m) => m.role !== 'system');
   return {
@@ -222,7 +244,18 @@ export function gemmaArgs(messages: Msg[], image: string | null) {
 const PATIENCE = 20_000; // a cloud that says nothing for this long hands over to the next
 
 export async function* answer(route: Route, messages: Msg[], image: string | null, signal: AbortSignal): AsyncGenerator<string> {
-  if (!('url' in route)) return yield* native('gemma', gemmaArgs(messages, image), signal);
+  if (!('url' in route)) {
+    return yield* native(
+      'localask',
+      {
+        modelId: route.modelId ?? '',
+        ...gemmaArgs(messages, image),
+        maxTokens: route.maxTokens ?? 512,
+        enableThinking: false,
+      },
+      signal,
+    );
+  }
   const quiet = new AbortController();
   const timer = setTimeout(() => quiet.abort(new Error('slow')), PATIENCE);
   const both = AbortSignal.any([signal, quiet.signal]);
@@ -260,7 +293,7 @@ export function why(name: string, e: unknown): string {
 /** Try a new key with a tiny question. Returns '' when it works, else what to do. */
 export async function tryKey(link: PhoneLink, p: Provider, key: string): Promise<string> {
   const ask = [{ role: 'user', content: 'Say OK.' }];
-  const [route] = routes({ ...link, cloudKey: '', nvidia: '', openrouter: '', google: '', claude: '', openai: '', [p]: key, off: [], paid: FREE.includes(p) ? '' : (p as Paid) }, {}, ask, null, false, { max_tokens: 8 });
+  const [route] = routes({ ...link, offlineOnly: false, cloudKey: '', nvidia: '', openrouter: '', google: '', claude: '', openai: '', [p]: key, off: [], paid: FREE.includes(p) ? '' : (p as Paid) }, {}, ask, null, false, { max_tokens: 8 });
   try {
     for await (const _ of answer(route, ask, null, AbortSignal.timeout(25_000))) break;
     return '';
@@ -270,7 +303,99 @@ export async function tryKey(link: PhoneLink, p: Provider, key: string): Promise
   }
 }
 
-// ---------------------------------------------------------------------- gemma
+// ---------------------------------------------------------------------- local models
+export type LocalModelState = {
+  id: string;
+  name: string;
+  family: string;
+  quantization: string;
+  backend: 'llamacpp' | 'litertlm';
+  repo: string;
+  filename: string;
+  sizeBytes: number;
+  downloadedBytes: number;
+  progress: number;
+  state: 'none' | 'loading' | 'waiting' | 'checking' | 'ready' | 'failed';
+  license: string;
+  experimental: boolean;
+  isDefault: boolean;
+  supportsVision: boolean;
+  warning: string;
+  recommendedMinRamGb: number;
+  estimatedRamMb: number;
+  memoryRisk: 'ok' | 'tight' | 'insufficient';
+  imported: boolean;
+  error: string;
+};
+
+export type LocalModelsSnapshot = {
+  activeModelId: string;
+  contextTokens: number;
+  totalRamBytes: number;
+  availRamBytes: number;
+  freeStorageBytes: number;
+  lowMemory: boolean;
+  hardware: {
+    abi: string;
+    llamaBackend: string;
+    gpuVerified: boolean;
+    gpuNote: string;
+  };
+  models: LocalModelState[];
+};
+
+const EMPTY_LOCAL_SNAPSHOT: LocalModelsSnapshot = {
+  activeModelId: 'qwen3-8b',
+  contextTokens: 2048,
+  totalRamBytes: 0,
+  availRamBytes: 0,
+  freeStorageBytes: 0,
+  lowMemory: false,
+  hardware: {
+    abi: 'arm64-v8a',
+    llamaBackend: 'CPU (arm64-v8a)',
+    gpuVerified: false,
+    gpuNote: 'CPU inference (GPU acceleration not promised without device verification).',
+  },
+  models: [],
+};
+
+export const localModelsState = (): Promise<LocalModelsSnapshot> =>
+  invoke<LocalModelsSnapshot>('plugin:ultronbrain|modelsstate').catch(() => EMPTY_LOCAL_SNAPSHOT);
+
+export const activeLocalModel = (s: LocalModelsSnapshot | null): LocalModelState | null => {
+  if (!s) return null;
+  const active = s.models.find((m) => m.id === s.activeModelId && m.state === 'ready');
+  return active ?? s.models.find((m) => m.state === 'ready') ?? null;
+};
+
+export const localModelDownload = (id: string, allowMetered = false): Promise<void> =>
+  invoke('plugin:ultronbrain|modeldownload', { id, allowMetered });
+
+export const localModelCancel = (id: string): Promise<void> =>
+  invoke('plugin:ultronbrain|modelcancel', { id });
+
+export const localModelImport = (): Promise<{ id: string; name: string; filename: string; sizeBytes: number }> =>
+  invoke('plugin:ultronbrain|modelimport');
+
+export const localModelSelect = (
+  id: string,
+  contextTokens: number,
+): Promise<{ activeModelId: string; contextTokens: number; memoryRisk: string; warning: string }> =>
+  invoke('plugin:ultronbrain|modelselect', { id, contextTokens });
+
+export const localModelDelete = (id: string): Promise<void> =>
+  invoke('plugin:ultronbrain|modeldelete', { id });
+
+export async function warmLocalModel(link: PhoneLink): Promise<void> {
+  const s = await localModelsState();
+  const ready = activeLocalModel(s);
+  if (!ready || s.lowMemory || ready.memoryRisk === 'insufficient') return;
+  if (link.offlineOnly || link.gemmaFirst || !navigator.onLine || !cloudNames(link).length) {
+    await invoke('plugin:ultronbrain|localwarm').catch(() => undefined);
+  }
+}
+
 export type GemmaState = { state: 'none' | 'loading' | 'waiting' | 'checking' | 'ready' | 'failed'; done: number; lowMemory: boolean };
 export const gemmaState = (): Promise<GemmaState> =>
   invoke<GemmaState>('plugin:ultronbrain|gemmastatus').catch(() => ({ state: 'none', done: 0, lowMemory: false }) as GemmaState);

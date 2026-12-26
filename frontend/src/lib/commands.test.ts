@@ -34,6 +34,13 @@ it.each([
   ['call +91 98765 43210', { action: 'call', text: '+919876543210' }],
   ['play Lonely by Akon', { action: 'playthis', text: 'Lonely by Akon' }],
   ['play a song called Kesariya on YouTube', { action: 'playthis', text: 'Kesariya' }],
+  ['Ultron, abrir WhatsApp', { action: 'open', text: 'WhatsApp' }],
+  ['abrir configurações de Wi-Fi', { action: 'settings', text: 'wifi' }],
+  ['definir alarme para 7:30 am', { action: 'alarm', hour: 7, minute: 30, text: '' }],
+  ['timer de 5 minutos', { action: 'timer', number: 300 }],
+  ['ligar a lanterna', { action: 'torch', number: 1 }],
+  ['qual a bateria', { action: 'battery' }],
+  ['aumentar o volume', { action: 'louder' }],
 ])('%s', (text, want) => expect(said(text)).toEqual(want));
 
 it.each([

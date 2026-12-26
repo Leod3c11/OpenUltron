@@ -35,6 +35,7 @@ import java.util.concurrent.ConcurrentHashMap
 @InvokeArg
 class ListenArgs {
     var lang: String = "en-US"
+    var offline: Boolean = false
 }
 
 @InvokeArg
@@ -43,6 +44,7 @@ class SpeakArgs {
     var lang: String = "en-US"
     var male: Boolean = true
     var rate: Float = 1f
+    var offline: Boolean = false
 }
 
 @InvokeArg
@@ -57,13 +59,14 @@ class QrArgs {
  * TextToSpeech, resolved when the sentence finishes. stop: cut both off.
  * qr: the text of a QR code in one camera picture (Android's web BarcodeDetector
  * needs a Google module many phones lack, and then silently finds nothing).
- * Nothing here talks to the network itself; Android's recognizer may.
+ * In offline mode, uses Android's on-device speech recognizer and offline-only TTS voices.
  */
 @TauriPlugin(
     permissions = [Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone")]
 )
 class VoicePlugin(private val activity: Activity) : Plugin(activity) {
     private var recognizer: SpeechRecognizer? = null
+    private var recognizerOffline: Boolean? = null
     private var pending: Invoke? = null // the listen call still waiting for a sentence
     private var disconnects = 0 // error 11s in a row, without a sentence in between
     private var tts: TextToSpeech? = null
@@ -106,7 +109,8 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
     private fun startListening(invoke: Invoke) {
         val args = invoke.parseArgs(ListenArgs::class.java)
         activity.runOnUiThread {
-            if (!SpeechRecognizer.isRecognitionAvailable(activity)) {
+            val hasOnDevice = android.os.Build.VERSION.SDK_INT >= 33 && SpeechRecognizer.isOnDeviceRecognitionAvailable(activity)
+            if (!SpeechRecognizer.isRecognitionAvailable(activity) && !(args.offline && hasOnDevice)) {
                 invoke.reject("This phone has no speech recognizer")
                 return@runOnUiThread
             }
@@ -115,7 +119,7 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
                 answer(pending, "") // a newer listen replaces it
             }
             pending = invoke
-            begin(invoke, args.lang)
+            begin(invoke, args.lang, args.offline)
         }
     }
 
@@ -129,17 +133,33 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(out)
     }
 
-    private fun fail(invoke: Invoke, error: Int) {
+    private fun fail(invoke: Invoke, error: Int, offline: Boolean) {
         if (pending !== invoke) return
         pending = null
-        invoke.reject(if (error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED) "Your phone's speech service isn't answering. Tap the core to try again." else "Speech recognizer error $error")
+        val msg = when {
+            offline && (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE || error == SpeechRecognizer.ERROR_NETWORK) ->
+                "Offline speech recognition for this language isn't installed on this phone. Download it in Android's speech settings or type your message."
+            error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED ->
+                "Your phone's speech service isn't answering. Tap the core to try again."
+            else -> "Speech recognizer error $error"
+        }
+        invoke.reject(msg)
     }
 
     // One recognizer, reused. Destroying and re-binding it for every sentence makes some
     // phones' recognition service drop the connection: error 11, ERROR_SERVER_DISCONNECTED.
-    private fun begin(invoke: Invoke, lang: String) {
+    private fun begin(invoke: Invoke, lang: String, offline: Boolean) {
         if (pending !== invoke) return // stopped or replaced while waiting to retry
-        val r = recognizer ?: SpeechRecognizer.createSpeechRecognizer(activity).also { recognizer = it }
+        if (recognizer != null && recognizerOffline != offline) {
+            recognizer?.destroy()
+            recognizer = null
+        }
+        val r = recognizer ?: run {
+            val useOnDevice = offline && android.os.Build.VERSION.SDK_INT >= 33 && SpeechRecognizer.isOnDeviceRecognitionAvailable(activity)
+            val created = if (useOnDevice) SpeechRecognizer.createOnDeviceSpeechRecognizer(activity) else SpeechRecognizer.createSpeechRecognizer(activity)
+            recognizerOffline = offline
+            created.also { recognizer = it }
+        }
         r.setRecognitionListener(object : RecognitionListener {
             override fun onResults(results: Bundle) {
                 answer(invoke, results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: "")
@@ -158,13 +178,13 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
                         recognizer?.destroy()
                         recognizer = null
                         if (++disconnects <= 3) {
-                            Handler(Looper.getMainLooper()).postDelayed({ begin(invoke, lang) }, 1_000L * disconnects)
+                            Handler(Looper.getMainLooper()).postDelayed({ begin(invoke, lang, offline) }, 1_000L * disconnects)
                         } else {
                             disconnects = 0
-                            fail(invoke, error)
+                            fail(invoke, error, offline)
                         }
                     }
-                    else -> fail(invoke, error)
+                    else -> fail(invoke, error, offline)
                 }
             }
             override fun onReadyForSpeech(params: Bundle?) {}
@@ -179,25 +199,30 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+            if (offline) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             // Android 13 and newer: words of ours it otherwise hears wrong ("orb mode" became "OB mode")
             putStringArrayListExtra("android.speech.extra.BIASING_STRINGS", arrayListOf("Ultron", "orb mode", "humanoid mode", "Pilot"))
         })
     }
 
     /** The voice you chose in Settings. Where the phone has none, its usual one, lowered or raised. */
-    private fun choose(t: TextToSpeech, want: Locale, male: Boolean) {
+    private fun choose(t: TextToSpeech, want: Locale, male: Boolean, offline: Boolean) {
         // Without that language Android silently keeps the last one: English read by a Hindi voice.
         val locale = if (t.setLanguage(want) >= TextToSpeech.LANG_AVAILABLE) want else Locale.US.also { t.language = it }
-        val key = "$locale $male"
-        val voice = chosen[key] ?: find(t, locale, male)?.also { if (!it.isNetworkConnectionRequired) chosen[key] = it }
+        val key = "$locale $male $offline"
+        val voice = chosen[key] ?: find(t, locale, male, offline)?.also { if (!it.isNetworkConnectionRequired) chosen[key] = it }
         using = voice?.takeIf { t.setVoice(it) == TextToSpeech.SUCCESS }
         val sex = if (using != null) male else runCatching { t.voice?.name }.getOrNull()?.let { VoiceRules.isMale(it) }
         t.setPitch(if (sex == male) 1f else if (male) 0.75f else 1.2f)
     }
 
-    private fun find(t: TextToSpeech, locale: Locale, male: Boolean): Voice? {
+    private fun find(t: TextToSpeech, locale: Locale, male: Boolean, offline: Boolean): Voice? {
         val all = runCatching { t.voices.orEmpty().filterNotNull() }.getOrDefault(emptyList())
-            .filter { it.name !in broken && (!it.isNetworkConnectionRequired || System.currentTimeMillis() > onlineAgain) }
+            .filter {
+                it.name !in broken &&
+                    (!offline || !it.isNetworkConnectionRequired) &&
+                    (!it.isNetworkConnectionRequired || System.currentTimeMillis() > onlineAgain)
+            }
         val best = VoiceRules.pick(all.map {
             VoiceInfo(it.name, iso(it.locale), land(it.locale), it.quality, it.isNetworkConnectionRequired,
                 TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in it.features.orEmpty())
@@ -209,7 +234,7 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
     private fun say(id: String, args: SpeakArgs) {
         val t = tts ?: return
         synchronized(speaking) {
-            choose(t, Locale.forLanguageTag(args.lang), args.male)
+            choose(t, Locale.forLanguageTag(args.lang), args.male, args.offline)
             t.setSpeechRate(args.rate.coerceIn(0.5f, 2f))
             sentences[id] = args to using
             if (t.speak(args.text, TextToSpeech.QUEUE_ADD, null, id) != TextToSpeech.SUCCESS) failed(id)

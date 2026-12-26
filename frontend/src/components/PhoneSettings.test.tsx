@@ -73,3 +73,15 @@ it('tells what is new after an update', () => {
   expect(card).toContain(`What’s new in ${NOTES[0].version}`);
   for (const [name] of NOTES[0].items) expect(card).toContain(name);
 });
+
+it('shows offline mode toggle and local models management controls', () => {
+  const ai = html('ai', { link: { ...loadLink(), offlineOnly: true } });
+  expect(ai).toContain('Offline mode');
+  expect(ai).toContain('Qwen3 4B/8B/14B, Gemma 3/4, or import GGUF');
+  expect(ai).toContain('Online AI keys and live web lookups are hidden while Offline mode is active.');
+  const gemma = html('gemma');
+  expect(gemma).toContain('Import .gguf file from phone');
+  expect(gemma).toContain('Context window');
+  expect(gemma).toContain('2,048 tokens');
+});
+

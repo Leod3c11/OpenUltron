@@ -1,6 +1,29 @@
-import { useEffect, useState } from 'react';
-import { ArrowLeft, Check, KeyRound, Monitor, Smartphone, X } from 'lucide-react';
-import { cloudNames, copyPcKeys, errorText, forgetPaidPcKeys, FREE, gemmaDelete, gemmaGet, gemmaState, keyOwner, openKeyPage, pasteKey, pcKeys, tryKey, type GemmaState, type Paid, type Provider } from '../lib/brain';
+import { useCallback, useEffect, useState } from 'react';
+import { ArrowLeft, Check, Cpu, FolderOpen, KeyRound, Monitor, Smartphone, Trash2, WifiOff, X } from 'lucide-react';
+import {
+  activeLocalModel,
+  cloudNames,
+  copyPcKeys,
+  errorText,
+  forgetPaidPcKeys,
+  FREE,
+  keyOwner,
+  localModelCancel,
+  localModelDelete,
+  localModelDownload,
+  localModelImport,
+  localModelSelect,
+  localModelsState,
+  openKeyPage,
+  pasteKey,
+  pcKeys,
+  tryKey,
+  type GemmaState,
+  type LocalModelsSnapshot,
+  type LocalModelState,
+  type Paid,
+  type Provider,
+} from '../lib/brain';
 import type { PhoneLink } from '../lib/phone';
 
 export type SetupStep = 'start' | 'key' | 'gemma';
@@ -14,25 +37,69 @@ const SIGN_IN: Record<Provider, string> = {
   openai: 'You pay OpenAI for what you use.',
 };
 const MAKE: Record<Provider, string> = { openrouter: 'Create Key', nvidia: 'Generate API Key', google: 'Create API key', claude: 'Create Key', openai: 'Create new secret key' };
+const CONTEXT_CHOICES = [2048, 3072, 4096, 6144, 8192] as const;
 
-/** Gemma's download, looked at every second. */
-export function useGemma(): GemmaState | null {
-  const [gemma, setGemma] = useState<GemmaState | null>(null);
-  useEffect(() => {
-    const look = () => void gemmaState().then(setGemma);
-    look();
-    const id = setInterval(look, 1000);
-    return () => clearInterval(id);
+const fmtGb = (bytes: number) => `${(bytes / 1_000_000_000).toFixed(bytes >= 10_000_000_000 ? 1 : 2).replace(/\.?0+$/, '')} GB`;
+
+const FALLBACK_GEMMA: LocalModelState = {
+  id: 'gemma-4-e2b',
+  name: 'Gemma 4 E2B',
+  family: 'Gemma 4',
+  quantization: 'LiteRT-LM',
+  backend: 'litertlm',
+  repo: 'litert-community/gemma-4-E2B-it-litert-lm',
+  filename: 'gemma-4-E2B-it.litertlm',
+  sizeBytes: 2_481_831_936,
+  downloadedBytes: 0,
+  progress: 0,
+  state: 'none',
+  license: 'Apache-2.0',
+  experimental: false,
+  isDefault: false,
+  supportsVision: true,
+  warning: '',
+  recommendedMinRamGb: 6,
+  estimatedRamMb: 3000,
+  memoryRisk: 'ok',
+  imported: false,
+  error: '',
+};
+
+/** Polls local model state once a second while visible. */
+export function useLocalModels(): [LocalModelsSnapshot | null, () => void] {
+  const [snap, setSnap] = useState<LocalModelsSnapshot | null>(null);
+  const refresh = useCallback(() => {
+    void localModelsState().then(setSnap);
   }, []);
-  return gemma;
+  useEffect(() => {
+    refresh();
+    const id = setInterval(refresh, 1000);
+    return () => clearInterval(id);
+  }, [refresh]);
+  return [snap, refresh];
 }
 
-/** First run on the phone: three ways, none needs the others. Later the same steps are pages in Settings. */
+/** Backwards-compatible hook projecting the active/Gemma state for status summaries. */
+export function useGemma(): GemmaState | null {
+  const [snap] = useLocalModels();
+  if (!snap) return null;
+  const active = activeLocalModel(snap);
+  const gemma = snap.models.find((m) => m.id === 'gemma-4-e2b');
+  const shown = active ?? gemma;
+  return {
+    state: shown?.state ?? 'none',
+    done: shown?.progress ?? 0,
+    lowMemory: snap.lowMemory,
+  };
+}
+
+/** First run on the phone: choose offline local models, PC link, or optional online AI keys. */
 export function PhoneSetup(p: { link: PhoneLink; step: SetupStep; onStep: (s: SetupStep) => void; onSave: (l: PhoneLink) => void; onScan: () => void; onClose: () => void }) {
   const { link, step, onStep: setStep } = p;
-  const gemma = useGemma();
+  const [localSnap, refreshLocal] = useLocalModels();
+  const active = activeLocalModel(localSnap);
   const clouds = cloudNames(link);
-  const ready = clouds.length > 0 || gemma?.state === 'ready';
+  const ready = clouds.length > 0 || !!active;
   return (
     <div className="pu" role="dialog" aria-modal="true" aria-label="Set up Ultron">
       <header>
@@ -42,32 +109,35 @@ export function PhoneSetup(p: { link: PhoneLink; step: SetupStep; onStep: (s: Se
       {step === 'start' && (
         <>
           <h2>How should I think?</h2>
-          <p>Pick one. Each has a free way, and you can add the others later.</p>
-          <button className="pu-way" onClick={p.onScan}>
-            <Monitor size={26} aria-hidden />
-            <span><b>Link my PC</b><small>Already use Ultron there? Scan its code. Your AI keys and OmniRoute come along.</small></span>
+          <p>Run 100% offline with local Qwen3 or Gemma models, link your PC, or add optional online keys.</p>
+          <button className="pu-way" onClick={() => setStep('gemma')}>
+            {active ? <Check size={26} aria-hidden /> : <Smartphone size={26} aria-hidden />}
+            <span>
+              <b>Offline local AI</b>
+              <small>{active ? `Ready: ${active.name} (${localSnap?.contextTokens ?? 2048} ctx)` : 'Qwen3 8B (default), Qwen3 4B, Qwen3 14B, Gemma 3/4, or import GGUF.'}</small>
+            </span>
           </button>
           <button className="pu-way" onClick={() => setStep('key')}>
             {clouds.length ? <Check size={26} aria-hidden /> : <KeyRound size={26} aria-hidden />}
-            <span><b>AI key</b><small>{clouds.length ? `Ready: ${clouds.join(', ')}` : 'Free from OpenRouter, NVIDIA or Google. Or your own Claude or OpenAI.'}</small></span>
+            <span><b>Online AI key (optional)</b><small>{clouds.length ? `Ready: ${clouds.join(', ')}` : 'Free from OpenRouter, NVIDIA or Google. Or your own Claude or OpenAI.'}</small></span>
           </button>
-          <button className="pu-way" onClick={() => setStep('gemma')}>
-            {gemma?.state === 'ready' ? <Check size={26} aria-hidden /> : <Smartphone size={26} aria-hidden />}
-            <span><b>On this phone</b><small>{gemma?.state === 'ready' ? 'Ready: Google Gemma' : 'Google Gemma. No key, private, works offline. 2.5 GB.'}</small></span>
+          <button className="pu-way" onClick={p.onScan}>
+            <Monitor size={26} aria-hidden />
+            <span><b>Link my PC</b><small>Already use Ultron there? Scan its code. Your AI keys and OmniRoute come along.</small></span>
           </button>
           <button className={ready ? 'jv-reset jv-go' : 'jv-reset'} onClick={p.onClose}>{ready ? 'Done' : 'Later'}</button>
         </>
       )}
       {step === 'key' && (
         <>
-          <h2>Your AI keys</h2>
+          <h2>Online AI keys (optional)</h2>
           <KeyStep link={link} onSave={p.onSave} />
         </>
       )}
       {step === 'gemma' && (
         <>
-          <h2>Gemma on this phone</h2>
-          <GemmaStep link={link} gemma={gemma} onSave={p.onSave} onDone={() => setStep('start')} />
+          <h2>Local models (Offline)</h2>
+          <GemmaStep link={link} local={localSnap} onRefresh={refreshLocal} onSave={p.onSave} onDone={() => setStep('start')} />
         </>
       )}
       <style>{SETUP_CSS}</style>
@@ -135,7 +205,7 @@ export function KeyStep({ link, onSave }: { link: PhoneLink; onSave: (l: PhoneLi
 
   return (
     <>
-      <p>Free ones take turns when one is busy. A paid one is used only while you switch it on, and it then answers first.</p>
+      <p>Optional online services. They are disabled whenever Offline mode is switched on. Free ones take turns when busy; paid ones ask before turning on.</p>
       {BRAINS.map((b) => {
         const free = FREE.includes(b as Provider);
         const pcHasAvail = !free && !!pc.paid_available?.includes(b as Paid);
@@ -193,42 +263,245 @@ export function KeyStep({ link, onSave }: { link: PhoneLink; onSave: (l: PhoneLi
   );
 }
 
-export function GemmaStep({ link, gemma, onSave, onDone }: { link: PhoneLink; gemma: GemmaState | null; onSave: (l: PhoneLink) => void; onDone?: () => void }) {
+/** Local models manager: Qwen3 4B/8B/14B, Gemma 3 12B, Gemma 4 E2B, SAF GGUF import, context window, unload-on-switch, and delete confirmation. */
+export function GemmaStep({
+  link,
+  gemma,
+  local,
+  onRefresh,
+  onSave,
+  onDone,
+}: {
+  link: PhoneLink;
+  gemma?: GemmaState | null;
+  local?: LocalModelsSnapshot | null;
+  onRefresh?: () => void;
+  onSave: (l: PhoneLink) => void;
+  onDone?: () => void;
+}) {
   const [note, setNote] = useState('');
-  const s = gemma?.state ?? 'none';
-  const pct = Math.min(100, Math.round((gemma?.done ?? 0) * 100));
-  const get = () => (setNote(''), void gemmaGet().catch((e) => setNote(errorText(e))));
+  const [importing, setImporting] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [allowMetered, setAllowMetered] = useState(false);
+
+  const models: LocalModelState[] = local?.models?.length
+    ? local.models
+    : [
+        {
+          ...FALLBACK_GEMMA,
+          state: gemma?.state ?? 'none',
+          progress: gemma?.done ?? 0,
+        },
+      ];
+  const activeId = local?.activeModelId || 'qwen3-8b';
+  const contextTokens = local?.contextTokens || 2048;
+  const anyReady = models.some((m) => m.state === 'ready');
+
+  const download = (id: string) => {
+    setNote('');
+    void localModelDownload(id, allowMetered).then(
+      () => onRefresh?.(),
+      (e) => setNote(errorText(e)),
+    );
+  };
+
+  const cancel = (id: string) => {
+    setNote('');
+    void localModelCancel(id).then(
+      () => onRefresh?.(),
+      (e) => setNote(errorText(e)),
+    );
+  };
+
+  const select = (id: string, ctx: number) => {
+    setNote('');
+    void localModelSelect(id, ctx).then(
+      (res) => {
+        if (res?.warning) setNote(res.warning);
+        onRefresh?.();
+      },
+      (e) => setNote(errorText(e)),
+    );
+  };
+
+  const remove = (id: string) => {
+    setNote('');
+    setConfirmDelete(null);
+    void localModelDelete(id).then(
+      () => onRefresh?.(),
+      (e) => setNote(errorText(e)),
+    );
+  };
+
+  const pickGguf = () => {
+    setNote('');
+    setImporting(true);
+    void localModelImport().then(
+      (res) => {
+        setImporting(false);
+        setNote(`Imported ${res.name} (${fmtGb(res.sizeBytes)}). Selecting it…`);
+        select(res.id, contextTokens);
+      },
+      (e) => {
+        setImporting(false);
+        const msg = errorText(e);
+        if (msg !== 'cancelled') setNote(msg);
+      },
+    );
+  };
+
   return (
     <>
-      <p>Google’s free AI runs inside your phone. It answers and sees pictures without internet, and nothing you say leaves the phone. Cloud keys are smarter and easier on the battery.</p>
-      {gemma?.lowMemory && s !== 'ready' && <p className="pu-warn">This phone has less than 6 GB of memory, so Gemma may be very slow or close by itself. A free key works better here.</p>}
-      {(s === 'none' || s === 'failed') && (
-        <>
-          {s === 'failed' && !note && <p role="status">The download didn’t finish. Try again.</p>}
-          <button className="jv-reset jv-go" onClick={get}>Download (2.5 GB, on Wi‑Fi)</button>
-        </>
+      <p>Models run directly on your phone (offline). Switching models or context automatically unloads the previous model from RAM.</p>
+
+      {local && local.totalRamBytes > 0 && (
+        <div className="pu-hw" role="region" aria-label="Device memory and inference backend">
+          <span>
+            <Cpu size={16} aria-hidden /> <b>{local.hardware.llamaBackend}</b> · {fmtGb(local.availRamBytes)} free of {fmtGb(local.totalRamBytes)} RAM · {fmtGb(local.freeStorageBytes)} free storage
+          </span>
+          <small>{local.hardware.gpuNote}</small>
+        </div>
       )}
-      {(s === 'loading' || s === 'waiting' || s === 'checking') && (
-        <>
-          <progress max={100} value={s === 'checking' ? 100 : pct} aria-label="Gemma download" />
-          <p role="status">
-            {s === 'checking' ? 'Checking the download…' : s === 'waiting' ? `Waiting for Wi‑Fi (${pct}%)` : `${pct}%. You can leave Ultron, it goes on.`}
-          </p>
-        </>
+
+      <label className="pu-check">
+        <input
+          type="checkbox"
+          checked={link.offlineOnly}
+          onChange={(e) => onSave({ ...link, offlineOnly: e.target.checked })}
+        />
+        <span>
+          <b><WifiOff size={15} aria-hidden style={{ display: 'inline', verticalAlign: '-2px', marginRight: 6 }} />Offline mode</b>
+          <small>Keep chats, voice, and commands strictly on this phone. Blocks cloud APIs and live web lookups.</small>
+        </span>
+      </label>
+
+      {!link.offlineOnly && (
+        <label className="pu-check">
+          <input type="checkbox" checked={link.gemmaFirst} onChange={(e) => onSave({ ...link, gemmaFirst: e.target.checked })} />
+          <span><b>Always use local model first</b><small>Off: cloud keys answer first, local model steps in offline or as fallback.</small></span>
+        </label>
       )}
-      {s === 'ready' && (
-        <>
-          <label className="pu-check">
-            <input type="checkbox" checked={link.gemmaFirst} onChange={(e) => onSave({ ...link, gemmaFirst: e.target.checked })} />
-            <span><b>Always use Gemma first</b><small>Off: Gemma steps in when there is no internet or no key.</small></span>
-          </label>
-          {onDone && <button className="jv-reset jv-go" onClick={onDone}>Done</button>}
-        </>
-      )}
-      {s !== 'none' && s !== 'checking' && (
-        <button className="jv-reset" onClick={() => void gemmaDelete()}>{s === 'ready' ? 'Remove it (frees 2.5 GB)' : 'Cancel'}</button>
-      )}
-      <p role="alert">{note}</p>
+
+      <div className="pu-ctx" role="group" aria-label="Context window (tokens)">
+        <div>
+          <b>Context window</b>
+          <small>Starts at 2,048 tokens. Larger contexts use more RAM.</small>
+        </div>
+        <div className="pu-ctx-pills">
+          {CONTEXT_CHOICES.map((c) => (
+            <button
+              key={c}
+              type="button"
+              className={contextTokens === c ? 'on' : ''}
+              aria-pressed={contextTokens === c}
+              onClick={() => select(activeId, c)}
+            >
+              {c.toLocaleString()}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="pu-actions">
+        <button type="button" className="jv-reset jv-go" disabled={importing} onClick={pickGguf}>
+          <FolderOpen size={18} aria-hidden style={{ display: 'inline', verticalAlign: '-3px', marginRight: 8 }} />
+          {importing ? 'Importing GGUF…' : 'Import .gguf file from phone'}
+        </button>
+        <label className="pu-inline-check">
+          <input type="checkbox" checked={allowMetered} onChange={(e) => setAllowMetered(e.target.checked)} />
+          <span>Allow mobile data for downloads (default: Wi‑Fi only)</span>
+        </label>
+      </div>
+
+      {note && <p className="pu-warn" role="alert">{note}</p>}
+
+      <div className="pu-models">
+        {models.map((m) => {
+          const isActive = activeId === m.id && m.state === 'ready';
+          const pct = Math.min(100, Math.round((m.progress ?? 0) * 100));
+          const sizeLabel = m.id === 'gemma-4-e2b' ? '2.5 GB' : fmtGb(m.sizeBytes);
+          return (
+            <section key={m.id} className={`pu-model ${isActive ? 'active' : ''}`} aria-label={m.name}>
+              <div className="pu-model-head">
+                <div>
+                  <b>{m.name}</b>
+                  <div className="pu-badges">
+                    <span className="pu-badge">{m.quantization}</span>
+                    {m.isDefault && <span className="pu-badge acc">Default</span>}
+                    {m.experimental && <span className="pu-badge warn">Experimental</span>}
+                    {m.supportsVision ? <span className="pu-badge acc">Vision</span> : <span className="pu-badge">Text only</span>}
+                    {m.imported && <span className="pu-badge">Imported</span>}
+                  </div>
+                </div>
+                <span className="pu-size">{sizeLabel}</span>
+              </div>
+
+              <small className="pu-meta">
+                {m.repo} · {m.license} · ~{(m.estimatedRamMb / 1000).toFixed(1)} GB RAM
+              </small>
+
+              {m.warning && <p className="pu-warn">{m.warning}</p>}
+              {m.memoryRisk === 'insufficient' && (
+                <p className="pu-warn">Insufficient free RAM right now for {m.name} at {contextTokens.toLocaleString()} tokens.</p>
+              )}
+              {m.memoryRisk === 'tight' && !m.warning && (
+                <p className="pu-warn">Tight RAM for this model; keep context at 2,048 and close other apps.</p>
+              )}
+              {m.error && <p className="pu-warn" role="status">{m.error}</p>}
+
+              {(m.state === 'none' || m.state === 'failed') && (
+                <button type="button" className="jv-reset jv-go" onClick={() => download(m.id)}>
+                  {m.id === 'gemma-4-e2b' ? `Download (2.5 GB, ${allowMetered ? 'any network' : 'on Wi‑Fi'})` : `Download (${sizeLabel}, ${allowMetered ? 'any network' : 'Wi‑Fi'})`}
+                </button>
+              )}
+
+              {(m.state === 'loading' || m.state === 'waiting' || m.state === 'checking') && (
+                <div className="pu-dl">
+                  <progress max={100} value={m.state === 'checking' ? 100 : pct} aria-label={`${m.name} download`} />
+                  <p role="status">
+                    {m.state === 'checking'
+                      ? 'Verifying SHA-256 checksum…'
+                      : m.state === 'waiting'
+                        ? `Waiting for Wi‑Fi (${pct}%)`
+                        : `${pct}% (${fmtGb(m.downloadedBytes)} / ${sizeLabel})`}
+                  </p>
+                  {m.state !== 'checking' && (
+                    <button type="button" className="jv-reset" onClick={() => cancel(m.id)}>Cancel</button>
+                  )}
+                </div>
+              )}
+
+              {m.state === 'ready' && (
+                <div className="pu-model-btns">
+                  <button
+                    type="button"
+                    className={`jv-reset ${isActive ? 'jv-go' : ''}`}
+                    disabled={isActive}
+                    onClick={() => select(m.id, contextTokens)}
+                  >
+                    {isActive ? 'Active model' : 'Use this model'}
+                  </button>
+                  {confirmDelete === m.id ? (
+                    <div className="pu-confirm" role="alertdialog" aria-label={`Delete ${m.name}?`}>
+                      <span>Delete {m.name} ({sizeLabel})?</span>
+                      <div>
+                        <button type="button" className="jv-reset jv-danger" onClick={() => remove(m.id)}>Confirm delete</button>
+                        <button type="button" className="jv-reset" onClick={() => setConfirmDelete(null)}>Cancel</button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button type="button" className="jv-reset" onClick={() => setConfirmDelete(m.id)} aria-label={`Delete ${m.name}`}>
+                      <Trash2 size={16} aria-hidden style={{ display: 'inline', verticalAlign: '-2px', marginRight: 6 }} /> Delete
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
+          );
+        })}
+      </div>
+
+      {anyReady && onDone && <button type="button" className="jv-reset jv-go" onClick={onDone}>Done</button>}
     </>
   );
 }
@@ -237,15 +510,38 @@ export const SETUP_CSS = `
 .pu{position:absolute;inset:0;z-index:11;display:flex;flex-direction:column;gap:16px;overflow-y:auto;padding:max(env(safe-area-inset-top),36px) 20px max(env(safe-area-inset-bottom),28px);background:#0d0404;color:var(--text);font:400 16px/1.45 "Geist Variable",sans-serif}
 .pu>header{display:flex;justify-content:space-between;flex:none}
 .pu h2{margin:0 0 -4px;font-size:32px;font-weight:300;line-height:1.15;letter-spacing:-.02em}
-.pu p{margin:0;color:var(--muted)}.pu p:empty{display:none}.pu .pu-warn{color:#ffb4a0}
+.pu p{margin:0;color:var(--muted)}.pu p:empty{display:none}.pu .pu-warn{color:#ffb4a0;font-size:14px}
 .pu-way{display:flex;align-items:center;gap:18px;flex:none;min-height:96px;padding:18px 20px;border:1px solid var(--edge);border-radius:28px;background:#1d0b0b;color:var(--text);text-align:left;font:inherit}
 .pu-way:active{background:#2c1010}.pu-way svg{flex:none;color:var(--acc)}
-.pu b{font-weight:500}.pu-way b{font-size:18px}.pu small{display:block;margin-top:2px;font-size:15px;line-height:1.4;color:var(--muted)}
-.pu .jv-reset{flex:none;width:100%;min-height:52px;border:1px solid var(--edge);border-radius:26px;background:none;color:var(--text);font:500 16px "Geist Variable",sans-serif}
-.pu .jv-go{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 22%,transparent)}.pu .jv-reset:disabled{opacity:.5}
-.pu-ai{flex:none;display:flex;flex-direction:column;gap:16px;padding:6px 20px;border:1px solid var(--edge);border-radius:28px;background:#1d0b0b}
-.pu-ai>div:first-child{display:flex;align-items:center;gap:16px}.pu-ai>div:first-child>button{flex:1;min-height:60px;padding:0;border:0;background:none;color:var(--text);text-align:left;font:inherit}
-.pu-ai>:last-child:not(:first-child){margin-bottom:14px}.pu-cost{display:flex;flex-direction:column;gap:12px}.pu-cost p{color:#ffb4a0}
+.pu b{font-weight:500}.pu-way b{font-size:18px}.pu small{display:block;margin-top:2px;font-size:14px;line-height:1.4;color:var(--muted)}
+.pu .jv-reset{flex:none;width:100%;min-height:48px;padding:0 16px;border:1px solid var(--edge);border-radius:24px;background:none;color:var(--text);font:500 15px "Geist Variable",sans-serif}
+.pu .jv-go{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 22%,transparent)}.pu .jv-reset:disabled{opacity:.65}
+.pu .jv-danger{border-color:#ff5b5b;background:rgba(255,60,60,.18);color:#ffd4d4}
+.pu-ai,.pu-model,.pu-hw,.pu-ctx{flex:none;display:flex;flex-direction:column;gap:12px;padding:14px 18px;border:1px solid var(--edge);border-radius:24px;background:#1d0b0b}
+.pu-model.active{border-color:var(--acc);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--acc) 45%,transparent)}
+.pu-hw span{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:14px}
+.pu-ctx-pills{display:flex;flex-wrap:wrap;gap:8px}
+.pu-ctx-pills button{min-height:40px;padding:0 14px;border:1px solid var(--edge);border-radius:20px;background:rgba(255,255,255,.04);color:var(--text);font:500 14px "Geist Variable",sans-serif}
+.pu-ctx-pills button.on{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 24%,transparent)}
+.pu-actions{display:flex;flex-direction:column;gap:10px}
+.pu-inline-check{display:flex;align-items:center;gap:10px;font-size:14px;color:var(--muted)}
+.pu-inline-check input{width:18px;height:18px;accent-color:var(--acc)}
+.pu-models{display:flex;flex-direction:column;gap:12px}
+.pu-model-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+.pu-model-head b{font-size:17px}
+.pu-size{flex:none;font-size:14px;color:var(--muted)}
+.pu-badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.pu-badge{padding:2px 8px;border-radius:10px;background:rgba(255,255,255,.08);font-size:12px;color:var(--muted)}
+.pu-badge.acc{background:color-mix(in srgb,var(--acc) 20%,transparent);color:var(--text)}
+.pu-badge.warn{background:rgba(255,154,90,.18);color:#ffc299}
+.pu-meta{font-size:13px;word-break:break-word}
+.pu-dl{display:flex;flex-direction:column;gap:8px}
+.pu-model-btns{display:flex;flex-direction:column;gap:8px}
+.pu-confirm{display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:16px;background:rgba(255,60,60,.08);border:1px solid rgba(255,90,90,.35)}
+.pu-confirm div{display:flex;gap:8px}
+.pu-confirm button{flex:1}
+.pu-ai>div:first-child{display:flex;align-items:center;gap:16px}.pu-ai>div:first-child>button{flex:1;min-height:48px;padding:0;border:0;background:none;color:var(--text);text-align:left;font:inherit}
+.pu-cost{display:flex;flex-direction:column;gap:12px}.pu-cost p{color:#ffb4a0}
 .pu ol{margin:0;padding:0;list-style:none;counter-reset:s;display:flex;flex-direction:column;gap:18px}
 .pu li{position:relative;padding-left:42px;counter-increment:s}
 .pu li::before{content:counter(s);position:absolute;left:0;top:-3px;width:28px;height:28px;border-radius:50%;background:rgba(255,255,255,.1);text-align:center;font-size:15px;line-height:28px}

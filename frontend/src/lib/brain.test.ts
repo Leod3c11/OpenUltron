@@ -6,7 +6,7 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: async (c: string, a: Record<string, unknown>) => (native.calls.push([c, a]), native.reply(c, a)),
 }));
 
-import { answer, copyPcKeys, forgetPaidPcKeys, gemmaArgs, keyOwner, pcKeys, routes, sseText, tryKey, warmGemma, why, type Route } from './brain';
+import { answer, cloudNames, copyPcKeys, forgetPaidPcKeys, gemmaArgs, keyOwner, pcKeys, routes, sseText, tryKey, warmGemma, why, type Route } from './brain';
 import { loadLink } from './phone';
 
 const NV = `nvapi-${'a'.repeat(40)}`;
@@ -198,3 +198,13 @@ it('says what to do when it fails', async () => {
   native.reply = (c) => { if (c.endsWith('|cloud')) throw '429'; }; // busy, but the key is right
   expect(await tryKey(link, 'nvidia', NV)).toBe('');
 });
+
+it('blocks all cloud routes and cloudNames when offlineOnly is enabled', () => {
+  const off = { ...link, offlineOnly: true, nvidia: NV, openrouter: OR, claude: CL, openai: OA };
+  expect(cloudNames(off, { nvidia: 'pc-nv', google: GO })).toEqual([]);
+  expect(routes(off, { nvidia: 'pc-nv' }, ask, null, false)).toEqual([]);
+  expect(routes(off, { nvidia: 'pc-nv' }, ask, null, { id: 'qwen3-8b', name: 'Qwen3 8B', supportsVision: false })).toEqual([
+    { name: 'Gemma', modelId: 'qwen3-8b', label: 'Qwen3 8B', supportsVision: false, maxTokens: undefined },
+  ]);
+});
+

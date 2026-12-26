@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { ArrowLeft, AudioLines, ChevronRight, CircleHelp, ExternalLink, Heart, KeyRound, MessageSquareText, Monitor, Palette, type LucideIcon } from 'lucide-react';
-import { cloudNames, errorText, openKeyPage } from '../lib/brain';
+import { activeLocalModel, cloudNames, errorText, openKeyPage } from '../lib/brain';
 import type { PhoneLink } from '../lib/phone';
 import { NOTES, type Notes } from '../lib/releaseNotes';
 import type { License } from '../lib/license';
 import type { Settings } from '../pages/UltronPage';
 import { OtherAi, PhoneLinkSettings } from './PhoneLink';
-import { GemmaStep, KeyStep, SETUP_CSS, useGemma } from './PhoneSetup';
+import { GemmaStep, KeyStep, SETUP_CSS, useLocalModels } from './PhoneSetup';
 import { UpdateRow, type UpdateState } from './PhoneUpdate';
 
 /**
@@ -21,7 +21,7 @@ export const pageBefore = (page: SettingsPage): SettingsPage | null => (page ===
 const TITLES: Record<SettingsPage, string> = {
   menu: 'Settings',
   ai: 'AI and keys',
-  gemma: 'Gemma on this phone',
+  gemma: 'Local models (Offline)',
   other: 'Another AI',
   pc: 'Your PC',
   voice: 'Voice and language',
@@ -82,7 +82,8 @@ type Props = {
 
 export function PhoneSettings(p: Props) {
   const { page, onPage: go, settings: s, update, link } = p;
-  const gemma = useGemma();
+  const [localModels, refreshLocal] = useLocalModels();
+  const activeLocal = activeLocalModel(localModels);
   const title = useRef<HTMLHeadingElement>(null);
   const body = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -95,6 +96,9 @@ export function PhoneSettings(p: Props) {
   const found = p.updates.update?.version;
   const male = s.kokoroVoice[1] === 'm';
   const voiceName = !p.linked || s.engine !== 'browser' ? (male ? 'Male' : 'Female') : 'Phone voice';
+  const localSummary = activeLocal
+    ? `${activeLocal.name} · ${(localModels?.contextTokens ?? 2048).toLocaleString()} ctx`
+    : 'Qwen3 4B/8B/14B, Gemma 3/4, or import GGUF';
 
   return (
     <aside ref={body} className="jv-drawer ps" role="dialog" aria-modal="true" aria-labelledby="ps-title">
@@ -107,7 +111,16 @@ export function PhoneSettings(p: Props) {
         {page === 'menu' && (
           <>
             <Card>
-              <Row icon={KeyRound} name="AI and keys" now={clouds.join(', ') || (gemma?.state === 'ready' ? 'Gemma on this phone' : 'Add a free key')} onClick={() => go('ai')} />
+              <Row
+                icon={KeyRound}
+                name="AI and keys"
+                now={
+                  link.offlineOnly
+                    ? `Offline · ${activeLocal?.name ?? 'Local model'}`
+                    : clouds.join(', ') || (activeLocal ? `${activeLocal.name} on this phone` : 'Add a free key')
+                }
+                onClick={() => go('ai')}
+              />
               <Row icon={Monitor} name="Your PC" now={link.standalone ? 'Not used' : p.linked ? 'Linked' : link.address && link.key ? 'Not answering' : 'Not linked yet'} onClick={() => go('pc')} />
             </Card>
             <Card>
@@ -124,14 +137,28 @@ export function PhoneSettings(p: Props) {
 
         {page === 'ai' && (
           <>
-            <div className="pu ps-pu"><KeyStep link={link} onSave={p.onSave} /></div>
             <Card>
-              <Row name="Gemma on this phone" now={gemma?.state === 'ready' ? 'Ready, works without internet' : 'Private and free, no key. 2.5 GB'} onClick={() => go('gemma')} />
-              <Row name="Another AI" now={link.cloudKey ? 'Key added' : 'Any service with an OpenAI-style address'} onClick={() => go('other')} />
+              <Switch
+                name="Offline mode"
+                now="Keep chats, voice, and commands local. Never sends data to online AI or search."
+                on={link.offlineOnly}
+                onFlip={(on) => p.onSave({ ...link, offlineOnly: on })}
+              />
+              <Row name="Gemma on this phone" now={localSummary} onClick={() => go('gemma')} />
             </Card>
+            {!link.offlineOnly ? (
+              <>
+                <div className="pu ps-pu"><KeyStep link={link} onSave={p.onSave} /></div>
+                <Card>
+                  <Row name="Another AI" now={link.cloudKey ? 'Key added' : 'Any service with an OpenAI-style address'} onClick={() => go('other')} />
+                </Card>
+              </>
+            ) : (
+              <p className="jv-hint">Online AI keys and live web lookups are hidden while Offline mode is active.</p>
+            )}
           </>
         )}
-        {page === 'gemma' && <div className="pu ps-pu"><GemmaStep link={link} gemma={gemma} onSave={p.onSave} /></div>}
+        {page === 'gemma' && <div className="pu ps-pu"><GemmaStep link={link} local={localModels} onRefresh={refreshLocal} onSave={p.onSave} /></div>}
         {page === 'other' && <OtherAi link={link} onChange={p.onLink} onSave={p.onSave} />}
 
         {page === 'pc' && (

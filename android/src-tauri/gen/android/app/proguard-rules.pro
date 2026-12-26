@@ -21,3 +21,7 @@
 #-renamesourcefileattribute SourceFile
 # Gemma: its native code looks these classes up by name.
 -keep class com.google.ai.edge.litertlm.** { *; }
+# llama.cpp JNI callbacks
+-keep class com.ultron.phone.LlamaEngine { *; }
+-keep class com.ultron.phone.LlamaEngine$* { *; }
+
