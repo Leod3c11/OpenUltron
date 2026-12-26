@@ -26,8 +26,12 @@ if(DEFINED ANDROID_ABI)
 endif()
 
 set(LLAMA_SRC "${CMAKE_CURRENT_LIST_DIR}/../../../../../../../third_party/llama.cpp")
+set(VULKAN_HPP_INC "${CMAKE_CURRENT_LIST_DIR}/../../../../../../../third_party/vulkan-hpp/include")
 if(NOT EXISTS "${LLAMA_SRC}/CMakeLists.txt")
     message(FATAL_ERROR "llama.cpp source not found at ${LLAMA_SRC}. Run android/scripts/setup-llama.sh first.")
+endif()
+if(EXISTS "${VULKAN_HPP_INC}/vulkan/vulkan.hpp")
+    include_directories(SYSTEM "${VULKAN_HPP_INC}")
 endif()
 
 add_subdirectory("${LLAMA_SRC}" build-llama)

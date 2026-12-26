@@ -8,6 +8,7 @@ import {
   forgetPaidPcKeys,
   FREE,
   keyOwner,
+  localModelAccel,
   localModelCancel,
   localModelDelete,
   localModelDownload,
@@ -295,6 +296,8 @@ export function GemmaStep({
       ];
   const activeId = local?.activeModelId || 'qwen3-8b';
   const contextTokens = local?.contextTokens || 2048;
+  const accelMode = local?.hardware?.accelMode || 'auto';
+  const cpuThreads = local?.hardware?.cpuThreads ?? 0;
   const anyReady = models.some((m) => m.state === 'ready');
 
   const download = (id: string) => {
@@ -320,6 +323,14 @@ export function GemmaStep({
         if (res?.warning) setNote(res.warning);
         onRefresh?.();
       },
+      (e) => setNote(errorText(e)),
+    );
+  };
+
+  const setAccel = (nextMode: 'auto' | 'gpu' | 'cpu', nextThreads: number) => {
+    setNote('');
+    void localModelAccel(nextMode, nextThreads).then(
+      () => onRefresh?.(),
       (e) => setNote(errorText(e)),
     );
   };
@@ -352,12 +363,12 @@ export function GemmaStep({
 
   return (
     <>
-      <p>Models run directly on your phone (offline). Switching models or context automatically unloads the previous model from RAM.</p>
+      <p>Models run directly on your phone (offline). Switching models, acceleration, or context automatically unloads the previous model from RAM.</p>
 
       {local && local.totalRamBytes > 0 && (
         <div className="pu-hw" role="region" aria-label="Device memory and inference backend">
           <span>
-            <Cpu size={16} aria-hidden /> <b>{local.hardware.llamaBackend}</b> · {fmtGb(local.availRamBytes)} free of {fmtGb(local.totalRamBytes)} RAM · {fmtGb(local.freeStorageBytes)} free storage
+            <Cpu size={16} aria-hidden /> <b>{local.hardware.activeBackend || local.hardware.llamaBackend}</b> · {fmtGb(local.availRamBytes)} free of {fmtGb(local.totalRamBytes)} RAM · {fmtGb(local.freeStorageBytes)} free storage
           </span>
           <small>{local.hardware.gpuNote}</small>
         </div>
@@ -381,6 +392,50 @@ export function GemmaStep({
           <span><b>Always use local model first</b><small>Off: cloud keys answer first, local model steps in offline or as fallback.</small></span>
         </label>
       )}
+
+      <div className="pu-ctx" role="group" aria-label="Hardware acceleration">
+        <div>
+          <b>Acceleration (CPU / GPU)</b>
+          <small>GPU uses Vulkan (GGUF) or ML Drift (LiteRT-LM); Auto falls back to CPU safely.</small>
+        </div>
+        <div className="pu-ctx-pills">
+          {([
+            ['auto', 'Auto (GPU+CPU)'],
+            ['gpu', 'GPU'],
+            ['cpu', 'CPU'],
+          ] as const).map(([mode, label]) => (
+            <button
+              key={mode}
+              type="button"
+              className={accelMode === mode ? 'on' : ''}
+              aria-pressed={accelMode === mode}
+              onClick={() => setAccel(mode, cpuThreads)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="pu-ctx" role="group" aria-label="CPU threads">
+        <div>
+          <b>CPU threads</b>
+          <small>Auto selects optimal performance cores for arm64-v8a.</small>
+        </div>
+        <div className="pu-ctx-pills">
+          {[0, 2, 4, 6, 8].map((t) => (
+            <button
+              key={t}
+              type="button"
+              className={cpuThreads === t ? 'on' : ''}
+              aria-pressed={cpuThreads === t}
+              onClick={() => setAccel(accelMode, t)}
+            >
+              {t === 0 ? 'Auto' : String(t)}
+            </button>
+          ))}
+        </div>
+      </div>
 
       <div className="pu-ctx" role="group" aria-label="Context window (tokens)">
         <div>
@@ -427,6 +482,7 @@ export function GemmaStep({
                   <b>{m.name}</b>
                   <div className="pu-badges">
                     <span className="pu-badge">{m.quantization}</span>
+                    {m.backend === 'litertlm' && <span className="pu-badge acc">CPU+GPU</span>}
                     {m.isDefault && <span className="pu-badge acc">Default</span>}
                     {m.experimental && <span className="pu-badge warn">Experimental</span>}
                     {m.supportsVision ? <span className="pu-badge acc">Vision</span> : <span className="pu-badge">Text only</span>}
@@ -441,11 +497,8 @@ export function GemmaStep({
               </small>
 
               {m.warning && <p className="pu-warn">{m.warning}</p>}
-              {m.memoryRisk === 'insufficient' && (
-                <p className="pu-warn">Insufficient free RAM right now for {m.name} at {contextTokens.toLocaleString()} tokens.</p>
-              )}
               {m.memoryRisk === 'tight' && !m.warning && (
-                <p className="pu-warn">Tight RAM for this model; keep context at 2,048 and close other apps.</p>
+                <p className="pu-warn">Heavy model for current free RAM; still unlocked to run (close background apps if slow).</p>
               )}
               {m.error && <p className="pu-warn" role="status">{m.error}</p>}
 

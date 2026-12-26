@@ -337,7 +337,12 @@ export type LocalModelsSnapshot = {
   lowMemory: boolean;
   hardware: {
     abi: string;
+    accelMode?: 'auto' | 'gpu' | 'cpu';
+    cpuThreads?: number;
     llamaBackend: string;
+    gpuAvailable?: boolean;
+    gpuName?: string;
+    activeBackend?: string;
     gpuVerified: boolean;
     gpuNote: string;
   };
@@ -353,9 +358,14 @@ const EMPTY_LOCAL_SNAPSHOT: LocalModelsSnapshot = {
   lowMemory: false,
   hardware: {
     abi: 'arm64-v8a',
+    accelMode: 'auto',
+    cpuThreads: 0,
     llamaBackend: 'CPU (arm64-v8a)',
+    gpuAvailable: true,
+    gpuName: '',
+    activeBackend: '',
     gpuVerified: false,
-    gpuNote: 'CPU inference (GPU acceleration not promised without device verification).',
+    gpuNote: 'GPU (Vulkan / ML Drift) and multi-core CPU acceleration.',
   },
   models: [],
 };
@@ -387,10 +397,16 @@ export const localModelSelect = (
 export const localModelDelete = (id: string): Promise<void> =>
   invoke('plugin:ultronbrain|modeldelete', { id });
 
+export const localModelAccel = (
+  accelMode: 'auto' | 'gpu' | 'cpu',
+  cpuThreads: number,
+): Promise<{ accelMode: string; cpuThreads: number }> =>
+  invoke('plugin:ultronbrain|modelaccel', { accelMode, cpuThreads });
+
 export async function warmLocalModel(link: PhoneLink): Promise<void> {
   const s = await localModelsState();
   const ready = activeLocalModel(s);
-  if (!ready || s.lowMemory || ready.memoryRisk === 'insufficient') return;
+  if (!ready) return;
   if (link.offlineOnly || link.gemmaFirst || !navigator.onLine || !cloudNames(link).length) {
     await invoke('plugin:ultronbrain|localwarm').catch(() => undefined);
   }

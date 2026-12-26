@@ -12,7 +12,18 @@ class ModelCatalogTest {
     fun `preset catalog has verified metadata and qwen3 8b default`() {
         val ids = ModelCatalog.PRESETS.map { it.id }
         assertEquals(
-            listOf("qwen3-8b", "qwen3-4b", "qwen3-14b", "gemma-3-12b", "gemma-4-e2b"),
+            listOf(
+                "qwen3-8b",
+                "qwen3-4b",
+                "qwen3-14b",
+                "gemma-3-12b",
+                "gemma-4-e2b",
+                "gemma-4-e4b",
+                "qwen3.5-4b-litert",
+                "qwen3-1.7b-litert",
+                "qwen2.5-1.5b-litert",
+                "phi-4-mini-litert",
+            ),
             ids,
         )
 
@@ -34,7 +45,8 @@ class ModelCatalogTest {
             if (spec.backend == ModelBackend.LLAMACPP) {
                 assertFalse("GGUF preset ${spec.id} without mmproj must not claim vision support", spec.supportsVision)
             } else {
-                assertTrue("LiteRT-LM Gemma 4 E2B should keep vision support", spec.supportsVision)
+                val expectedVision = spec.id == "gemma-4-e2b" || spec.id == "gemma-4-e4b"
+                assertEquals("Vision flag for ${spec.id}", expectedVision, spec.supportsVision)
             }
         }
     }

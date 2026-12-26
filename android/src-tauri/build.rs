@@ -24,6 +24,7 @@ fn main() {
                     "modelimport",
                     "modelselect",
                     "modeldelete",
+                    "modelaccel",
                     "localwarm",
                     "localask",
                     "gemma",

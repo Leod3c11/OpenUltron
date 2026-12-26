@@ -14,6 +14,8 @@ class LlamaEngine(private val context: Context) {
 
     @Volatile private var loadedPath: String? = null
     @Volatile private var loadedCtx: Int = 0
+    @Volatile private var loadedAccelMode: Int = 0
+    @Volatile private var loadedThreads: Int = 0
     @Volatile private var initialized = false
 
     @Synchronized
@@ -34,21 +36,24 @@ class LlamaEngine(private val context: Context) {
     }
 
     /**
-     * Load [modelPath] with [contextSize] (>= 2048). Returns 0 on success, 1 on bad/unsupported file, 2 on OOM.
+     * Load [modelPath] with [contextSize] (>= 2048), [threads] (0 = auto), and [accelMode] (0 = auto, 1 = gpu, 2 = cpu).
+     * Returns 0 on success, 1 on bad/unsupported file, 2 on OOM, 3 on missing backend.
      */
     @Synchronized
-    fun load(modelPath: String, contextSize: Int): Int {
+    fun load(modelPath: String, contextSize: Int, threads: Int = 0, accelMode: Int = 0): Int {
         val f = File(modelPath)
         if (!f.exists() || !f.isFile || !f.canRead()) return 1
         val targetCtx = contextSize.coerceAtLeast(2048)
-        if (loadedPath == modelPath && loadedCtx == targetCtx) return 0
+        if (loadedPath == modelPath && loadedCtx == targetCtx && loadedThreads == threads && loadedAccelMode == accelMode) return 0
         ensureInit()
         // Always unload previous model before allocating the next one.
         unload()
-        val rc = nativeLoad(modelPath, targetCtx, 0)
+        val rc = nativeLoad(modelPath, targetCtx, threads, accelMode)
         if (rc == 0) {
             loadedPath = modelPath
             loadedCtx = nativeContextSize().takeIf { it > 0 } ?: targetCtx
+            loadedThreads = threads
+            loadedAccelMode = accelMode
         } else {
             loadedPath = null
             loadedCtx = 0
@@ -58,6 +63,18 @@ class LlamaEngine(private val context: Context) {
 
     fun isLoaded(modelPath: String, contextSize: Int): Boolean =
         loadedPath == modelPath && loadedCtx == contextSize.coerceAtLeast(2048)
+
+    fun hasGpu(): Boolean = runCatching {
+        ensureInit()
+        nativeHasGpu()
+    }.getOrDefault(false)
+
+    fun gpuName(): String = runCatching {
+        ensureInit()
+        nativeGpuName()
+    }.getOrDefault("")
+
+    fun activeAccel(): String = if (initialized && loadedPath != null) nativeActiveAccel() else ""
 
     fun modelDescription(): String = if (initialized && loadedPath != null) nativeModelDesc() else ""
 
@@ -99,10 +116,13 @@ class LlamaEngine(private val context: Context) {
     }
 
     private external fun nativeInit(nativeLibDir: String)
-    private external fun nativeLoad(modelPath: String, requestedCtx: Int, requestedThreads: Int): Int
+    private external fun nativeLoad(modelPath: String, requestedCtx: Int, requestedThreads: Int, accelMode: Int): Int
     private external fun nativeContextSize(): Int
     private external fun nativeModelDesc(): String
     private external fun nativeLastError(): String
+    private external fun nativeHasGpu(): Boolean
+    private external fun nativeGpuName(): String
+    private external fun nativeActiveAccel(): String
     private external fun nativeGenerate(
         roles: Array<String>,
         contents: Array<String>,

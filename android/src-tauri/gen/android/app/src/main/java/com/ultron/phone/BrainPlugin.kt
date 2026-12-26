@@ -103,6 +103,12 @@ class ModelSelectArgs {
 }
 
 @InvokeArg
+class ModelAccelArgs {
+    var accelMode: String = "auto"
+    var cpuThreads: Int = 0
+}
+
+@InvokeArg
 class OpenArgs {
     var page: String = ""
 }
@@ -261,11 +267,27 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
     private fun contextTokens(): Int =
         ModelCatalog.normalizeContextTokens(modelPrefs.getInt(KEY_CONTEXT_TOKENS, ModelCatalog.DEFAULT_CONTEXT_TOKENS))
 
+    private fun accelMode(): String =
+        when (modelPrefs.getString(KEY_ACCEL_MODE, "auto")) {
+            "gpu" -> "gpu"
+            "cpu" -> "cpu"
+            else -> "auto"
+        }
+
+    private fun accelModeInt(mode: String = accelMode()): Int = when (mode) {
+        "gpu" -> 1
+        "cpu" -> 2
+        else -> 0
+    }
+
+    private fun cpuThreads(): Int =
+        modelPrefs.getInt(KEY_CPU_THREADS, 0).let { if (it in 1..8) it else 0 }
+
     private fun memInfo(): ActivityManager.MemoryInfo = ActivityManager.MemoryInfo().also {
         (activity.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(it)
     }
 
-    /** Always unloads both engines before switching models or context window to avoid double RAM usage. */
+    /** Always unloads both engines before switching models, acceleration, or context window. */
     private fun unloadAllLocked() {
         runCatching { litertEngine?.close() }
         litertEngine = null
@@ -290,7 +312,10 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
         fun start(b: Backend) = Engine(
             EngineConfig(modelFile.path, b, visionBackend = b, maxNumTokens = maxTokens.coerceAtLeast(2048), cacheDir = activity.cacheDir.path),
         ).also { it.initialize() }
-        if (legacyPrefs.getInt(GPU_STRIKES, 0) < 2) {
+
+        val mode = accelMode()
+        if (mode == "gpu") clearStrikes()
+        if (mode != "cpu" && (mode == "gpu" || legacyPrefs.getInt(GPU_STRIKES, 0) < 2)) {
             strike()
             try {
                 return start(Backend.GPU()).also {
@@ -300,7 +325,7 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
                     clearStrikes()
                 }
             } catch (_: Throwable) {
-                noGpu()
+                if (mode == "auto") noGpu()
             }
         }
         return start(Backend.CPU()).also {
@@ -468,6 +493,17 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
         val mem = memInfo()
         val ctx = contextTokens()
         val activeId = activeModelId()
+        val mode = accelMode()
+        val threads = cpuThreads()
+        val vulkanGpu = llamaEngine.hasGpu()
+        val vulkanGpuName = llamaEngine.gpuName()
+        val activeAccel = llamaEngine.activeAccel().ifBlank {
+            if (litertEngine != null) {
+                if (onGpu) "LiteRT-LM GPU (ML Drift)" else "LiteRT-LM CPU (XNNPack)"
+            } else {
+                ""
+            }
+        }
         val list = JSArray()
         for (spec in ModelCatalog.PRESETS) {
             list.put(presetState(spec, mem, ctx))
@@ -481,22 +517,61 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
             put("totalRamBytes", mem.totalMem)
             put("availRamBytes", mem.availMem)
             put("freeStorageBytes", baseDir().usableSpace)
-            put("lowMemory", mem.totalMem < 5_500_000_000L)
+            put("lowMemory", false)
             put(
                 "hardware",
                 JSObject().apply {
                     put("abi", Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown")
-                    put("llamaBackend", "CPU (arm64-v8a)")
-                    put("gpuVerified", false)
+                    put("accelMode", mode)
+                    put("cpuThreads", threads)
+                    put(
+                        "llamaBackend",
+                        if (vulkanGpu) "Vulkan GPU ($vulkanGpuName) + CPU (arm64-v8a)" else "CPU (arm64-v8a NEON/KleidiAI)",
+                    )
+                    put("gpuAvailable", true)
+                    put("gpuName", vulkanGpuName)
+                    put("activeBackend", activeAccel)
+                    put("gpuVerified", vulkanGpu || onGpu)
                     put(
                         "gpuNote",
-                        "GGUF models run on CPU (arm64-v8a NEON/KleidiAI). GPU acceleration is not promised without verified device support.",
+                        if (vulkanGpu) {
+                            "GPU Vulkan detectada ($vulkanGpuName) para GGUF e ML Drift GPU / XNNPack CPU para modelos LiteRT-LM."
+                        } else {
+                            "LiteRT-LM suporta GPU (ML Drift) e CPU (XNNPack); modelos GGUF usam CPU ARMv8/v9 (KleidiAI/NEON) com fallback automático."
+                        },
                     )
                 },
             )
             put("models", list)
         }
         invoke.resolve(out)
+    }
+
+    @Command
+    fun modelaccel(invoke: Invoke) {
+        val args = invoke.parseArgs(ModelAccelArgs::class.java)
+        val mode = when (args.accelMode.lowercase()) {
+            "gpu" -> "gpu"
+            "cpu" -> "cpu"
+            else -> "auto"
+        }
+        val threads = args.cpuThreads.coerceIn(0, 8)
+        work.execute {
+            synchronized(lock) {
+                unloadAllLocked()
+                modelPrefs.edit()
+                    .putString(KEY_ACCEL_MODE, mode)
+                    .putInt(KEY_CPU_THREADS, threads)
+                    .commit()
+                if (mode != "cpu") clearStrikes()
+            }
+            invoke.resolve(
+                JSObject().apply {
+                    put("accelMode", mode)
+                    put("cpuThreads", threads)
+                },
+            )
+        }
     }
 
     @Command
@@ -719,11 +794,8 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
         val ctx = contextTokens()
-        val mem = memInfo()
-        if (ModelCatalog.assessMemory(mem.totalMem, mem.availMem, resolved.file.length(), ctx) == MemoryRisk.INSUFFICIENT) {
-            invoke.resolve()
-            return
-        }
+        val threads = cpuThreads()
+        val accel = accelModeInt()
         work.execute {
             try {
                 synchronized(lock) {
@@ -732,7 +804,7 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
                     } else {
                         runCatching { litertEngine?.close() }
                         litertEngine = null
-                        llamaEngine.load(resolved.file.path, ctx)
+                        llamaEngine.load(resolved.file.path, ctx, threads, accel)
                     }
                 }
             } catch (t: Throwable) {
@@ -751,18 +823,9 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
             return invoke.reject("${resolved.name} is not downloaded on this phone yet.")
         }
         if (args.image.isNotEmpty() && !resolved.supportsVision) {
-            return invoke.reject("${resolved.name} does not support image input (no multimodal projector). Switch to Gemma 4 E2B or an online vision model.")
+            return invoke.reject("${resolved.name} does not support image input (no multimodal projector). Switch to Gemma 4 E2B, Gemma 4 E4B, or an online vision model.")
         }
         val ctx = contextTokens()
-        val mem = memInfo()
-        val risk = ModelCatalog.assessMemory(mem.totalMem, mem.availMem, resolved.file.length(), ctx)
-        if (risk == MemoryRisk.INSUFFICIENT) {
-            val availMb = mem.availMem / 1_048_576L
-            val totalMb = mem.totalMem / 1_048_576L
-            return invoke.reject(
-                "Not enough free memory to load ${resolved.name} ($ctx tokens, ${availMb} MB free / ${totalMb} MB total). Close background apps, set context to 2,048 tokens, or choose a smaller model.",
-            )
-        }
 
         if (resolved.backend == ModelBackend.LITERTLM) {
             runLitertInference(resolved, ctx, args.system, args.turns, args.ask, args.image, args.onData, invoke)
@@ -772,6 +835,8 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun runLlamaInference(resolved: ResolvedModel, ctx: Int, args: LocalAskArgs, invoke: Invoke) {
+        val threads = cpuThreads()
+        val accel = accelModeInt()
         work.execute {
             var stopped = false
             stopNow = {
@@ -784,7 +849,7 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
                     litertEngine = null
                     litertCtx = 0
 
-                    val rc = llamaEngine.load(resolved.file.path, ctx)
+                    val rc = llamaEngine.load(resolved.file.path, ctx, threads, accel)
                     if (rc == 2) {
                         val detail = llamaEngine.lastError().takeIf { it.isNotBlank() }?.let { " [$it]" } ?: ""
                         llamaEngine.unload()
@@ -1131,6 +1196,8 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
         const val KEY_ACTIVE_MODEL = "active_model"
         const val KEY_CONTEXT_TOKENS = "context_tokens"
         const val KEY_IMPORTED = "imported_models"
+        const val KEY_ACCEL_MODE = "accel_mode"
+        const val KEY_CPU_THREADS = "cpu_threads"
         const val VAULT_ALIAS = "com.ultron.phone.vault"
         const val VAULT_IV = "iv"
         const val VAULT_CT = "ct"

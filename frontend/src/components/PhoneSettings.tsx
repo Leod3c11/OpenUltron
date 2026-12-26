@@ -98,7 +98,7 @@ export function PhoneSettings(p: Props) {
   const voiceName = !p.linked || s.engine !== 'browser' ? (male ? 'Male' : 'Female') : 'Phone voice';
   const localSummary = activeLocal
     ? `${activeLocal.name} · ${(localModels?.contextTokens ?? 2048).toLocaleString()} ctx`
-    : 'Qwen3 4B/8B/14B, Gemma 3/4, or import GGUF';
+    : 'Gemma 4 E2B/E4B, Qwen3/3.5, Phi-4, or import GGUF';
 
   return (
     <aside ref={body} className="jv-drawer ps" role="dialog" aria-modal="true" aria-labelledby="ps-title">

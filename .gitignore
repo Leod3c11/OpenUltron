@@ -132,8 +132,9 @@ minion_logs/
 *.oj-debug.json
 oj-debug.*.json
 
-# Android llama.cpp source checkout (fetched by android/scripts/setup-llama.sh)
+# Android llama.cpp + Vulkan-Hpp checkouts (fetched by android/scripts/setup-llama.sh)
 android/third_party/llama.cpp/
+android/third_party/vulkan-hpp/
 android/src-tauri/gen/android/tauri.build.gradle.kts
 android/src-tauri/gen/android/app/tauri.build.gradle.kts
 android/src-tauri/gen/android/app/tauri.properties

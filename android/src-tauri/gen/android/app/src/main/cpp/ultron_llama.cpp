@@ -42,9 +42,26 @@ common_chat_templates_ptr g_chat_templates;
 common_sampler *g_sampler = nullptr;
 int g_n_ctx = MIN_CONTEXT_SIZE;
 std::string g_last_error;
+std::string g_active_accel = "CPU";
+int g_loaded_threads = 0;
 
 void set_last_error(const std::string &msg) {
     if (!msg.empty()) g_last_error = msg;
+}
+
+ggml_backend_dev_t find_gpu_device() {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+    return dev;
+}
+
+std::string gpu_device_name() {
+    ggml_backend_dev_t dev = find_gpu_device();
+    if (!dev) return "";
+    const char *desc = ggml_backend_dev_description(dev);
+    if (desc && *desc) return std::string(desc);
+    const char *name = ggml_backend_dev_name(dev);
+    return name ? std::string(name) : "Vulkan GPU";
 }
 
 void android_log_cb(enum ggml_log_level level, const char *text, void *) {
@@ -159,30 +176,93 @@ bool ends_with(const std::string &s, const std::string &suffix) {
            s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-void ensure_cpu_backend_loaded(const std::string &lib_dir) {
+void ensure_backends_loaded(const std::string &lib_dir) {
     if (!lib_dir.empty()) {
         LOGi("Loading GGML backends from %s", lib_dir.c_str());
         ggml_backend_load_all_from_path(lib_dir.c_str());
     }
-    if (ggml_backend_reg_count() > 0) return;
-
-    // Fallback when native libs are loaded directly from APK without filesystem extraction.
-    static constexpr const char *kCpuVariants[] = {
-        "libggml-cpu-android_armv9.2_2.so",
-        "libggml-cpu-android_armv9.2_1.so",
-        "libggml-cpu-android_armv9.0_1.so",
-        "libggml-cpu-android_armv8.6_1.so",
-        "libggml-cpu-android_armv8.2_2.so",
-        "libggml-cpu-android_armv8.2_1.so",
-        "libggml-cpu-android_armv8.0_1.so",
-        "libggml-cpu.so",
-    };
-    for (const char *soname : kCpuVariants) {
-        if (ggml_backend_load(soname) != nullptr) {
-            LOGi("Loaded GGML CPU backend by soname: %s", soname);
-            break;
+    if (ggml_backend_reg_by_name("CPU") == nullptr) {
+        // Fallback when native libs are loaded directly from APK without filesystem extraction.
+        static constexpr const char *kCpuVariants[] = {
+            "libggml-cpu-android_armv9.2_2.so",
+            "libggml-cpu-android_armv9.2_1.so",
+            "libggml-cpu-android_armv9.0_1.so",
+            "libggml-cpu-android_armv8.6_1.so",
+            "libggml-cpu-android_armv8.2_2.so",
+            "libggml-cpu-android_armv8.2_1.so",
+            "libggml-cpu-android_armv8.0_1.so",
+            "libggml-cpu.so",
+        };
+        for (const char *soname : kCpuVariants) {
+            if (ggml_backend_load(soname) != nullptr) {
+                LOGi("Loaded GGML CPU backend by soname: %s", soname);
+                break;
+            }
         }
     }
+    if (!find_gpu_device()) {
+        if (ggml_backend_load("libggml-vulkan.so") != nullptr) {
+            LOGi("Loaded GGML Vulkan GPU backend by soname");
+        }
+    }
+}
+
+int load_with_layers_locked(
+        const std::string &path,
+        int requestedCtx,
+        int n_threads,
+        int gpu_layers) {
+    unload_locked();
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = gpu_layers;
+
+    g_model = llama_model_load_from_file(path.c_str(), mparams);
+    if (!g_model) {
+        if (g_last_error.empty()) set_last_error("llama_model_load_from_file returned null");
+        LOGe("llama_model_load_from_file failed for %s (gpu_layers=%d): %s", path.c_str(), gpu_layers, g_last_error.c_str());
+        return 1;
+    }
+
+    const int trained_ctx = llama_model_n_ctx_train(g_model);
+    int n_ctx = std::clamp(requestedCtx, MIN_CONTEXT_SIZE, MAX_CONTEXT_SIZE);
+    if (trained_ctx > 0 && n_ctx > trained_ctx) {
+        n_ctx = std::max(512, trained_ctx);
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = static_cast<uint32_t>(n_ctx);
+    cparams.n_batch = BATCH_SIZE;
+    cparams.n_ubatch = BATCH_SIZE;
+    cparams.n_threads = n_threads;
+    cparams.n_threads_batch = n_threads;
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+
+    g_context = llama_init_from_model(g_model, cparams);
+    if (!g_context) {
+        set_last_error("llama_init_from_model returned null (insufficient memory for context)");
+        LOGe("llama_init_from_model failed (n_ctx=%d, gpu_layers=%d)", n_ctx, gpu_layers);
+        unload_locked();
+        return 2;
+    }
+
+    g_n_ctx = n_ctx;
+    g_loaded_threads = n_threads;
+    g_batch = common_batch(g_context);
+    g_chat_templates = common_chat_templates_init(g_model, "");
+
+    common_params_sampling sparams;
+    sparams.temp = 0.6f;
+    sparams.top_k = 40;
+    sparams.top_p = 0.95f;
+    sparams.penalty_repeat = 1.08f;
+    g_sampler = common_sampler_init(g_model, sparams);
+    if (!g_sampler) {
+        set_last_error("common_sampler_init returned null");
+        unload_locked();
+        return 2;
+    }
+    return 0;
 }
 
 } // namespace
@@ -195,10 +275,13 @@ Java_com_ultron_phone_LlamaEngine_nativeInit(JNIEnv *env, jobject, jstring jNati
     g_last_error.clear();
     llama_log_set(android_log_cb, nullptr);
     const std::string lib_dir = jstring_to_std(env, jNativeLibDir);
-    ensure_cpu_backend_loaded(lib_dir);
+    ensure_backends_loaded(lib_dir);
     llama_backend_init();
     g_backend_ready = true;
-    LOGi("llama.cpp backend ready (regs=%zu). System info: %s", ggml_backend_reg_count(), llama_print_system_info());
+    LOGi("llama.cpp backend ready (regs=%zu, gpu=%s). System info: %s",
+         ggml_backend_reg_count(),
+         gpu_device_name().c_str(),
+         llama_print_system_info());
 }
 
 extern "C"
@@ -209,20 +292,42 @@ Java_com_ultron_phone_LlamaEngine_nativeLastError(JNIEnv *env, jobject) {
 }
 
 extern "C"
+JNIEXPORT jboolean JNICALL
+Java_com_ultron_phone_LlamaEngine_nativeHasGpu(JNIEnv *, jobject) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return find_gpu_device() != nullptr ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_ultron_phone_LlamaEngine_nativeGpuName(JNIEnv *env, jobject) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return env->NewStringUTF(gpu_device_name().c_str());
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_ultron_phone_LlamaEngine_nativeActiveAccel(JNIEnv *env, jobject) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return env->NewStringUTF(g_active_accel.c_str());
+}
+
+extern "C"
 JNIEXPORT jint JNICALL
 Java_com_ultron_phone_LlamaEngine_nativeLoad(
         JNIEnv *env,
         jobject,
         jstring jModelPath,
         jint requestedCtx,
-        jint requestedThreads) {
+        jint requestedThreads,
+        jint accelMode) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_cancel.store(false);
     g_last_error.clear();
     unload_locked();
 
     if (ggml_backend_reg_count() == 0) {
-        set_last_error("No GGML CPU backend registered.");
+        set_last_error("No GGML CPU/GPU backend registered.");
         LOGe("%s", g_last_error.c_str());
         return 3;
     }
@@ -233,62 +338,33 @@ Java_com_ultron_phone_LlamaEngine_nativeLoad(
         return 1;
     }
 
+    const int online_cpus = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
+    int n_threads = requestedThreads > 0
+            ? static_cast<int>(requestedThreads)
+            : std::clamp(online_cpus - N_THREADS_HEADROOM, N_THREADS_MIN, N_THREADS_MAX);
+    n_threads = std::clamp(n_threads, 1, 8);
+
+    const bool has_gpu = (find_gpu_device() != nullptr);
+    const bool try_gpu = has_gpu && (accelMode != 2);
+
     try {
-        llama_model_params mparams = llama_model_default_params();
-        mparams.n_gpu_layers = 0; // CPU-only unless verified GPU backend is explicitly configured
-
-        g_model = llama_model_load_from_file(path.c_str(), mparams);
-        if (!g_model) {
-            if (g_last_error.empty()) set_last_error("llama_model_load_from_file returned null");
-            LOGe("llama_model_load_from_file failed for %s: %s", path.c_str(), g_last_error.c_str());
-            return 1;
+        if (try_gpu) {
+            int rc = load_with_layers_locked(path, static_cast<int>(requestedCtx), n_threads, 99);
+            if (rc == 0) {
+                g_active_accel = "GPU (Vulkan: " + gpu_device_name() + ") + CPU (" + std::to_string(n_threads) + " threads)";
+                LOGi("Loaded GGUF on %s n_ctx=%d", g_active_accel.c_str(), g_n_ctx);
+                return 0;
+            }
+            LOGw("Vulkan GPU load failed (rc=%d: %s), falling back to CPU", rc, g_last_error.c_str());
+            g_last_error.clear();
         }
 
-        const int trained_ctx = llama_model_n_ctx_train(g_model);
-        int n_ctx = std::clamp(static_cast<int>(requestedCtx), MIN_CONTEXT_SIZE, MAX_CONTEXT_SIZE);
-        if (trained_ctx > 0 && n_ctx > trained_ctx) {
-            n_ctx = std::max(512, trained_ctx);
+        int rc = load_with_layers_locked(path, static_cast<int>(requestedCtx), n_threads, 0);
+        if (rc == 0) {
+            g_active_accel = std::string(try_gpu ? "CPU fallback (" : "CPU (") + std::to_string(n_threads) + " threads)";
+            LOGi("Loaded GGUF on %s n_ctx=%d", g_active_accel.c_str(), g_n_ctx);
         }
-
-        const int online_cpus = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
-        int n_threads = requestedThreads > 0
-                ? static_cast<int>(requestedThreads)
-                : std::clamp(online_cpus - N_THREADS_HEADROOM, N_THREADS_MIN, N_THREADS_MAX);
-        n_threads = std::clamp(n_threads, 1, 8);
-
-        llama_context_params cparams = llama_context_default_params();
-        cparams.n_ctx = static_cast<uint32_t>(n_ctx);
-        cparams.n_batch = BATCH_SIZE;
-        cparams.n_ubatch = BATCH_SIZE;
-        cparams.n_threads = n_threads;
-        cparams.n_threads_batch = n_threads;
-
-        g_context = llama_init_from_model(g_model, cparams);
-        if (!g_context) {
-            set_last_error("llama_init_from_model returned null (insufficient memory for context)");
-            LOGe("llama_init_from_model failed (likely insufficient memory for n_ctx=%d)", n_ctx);
-            unload_locked();
-            return 2;
-        }
-
-        g_n_ctx = n_ctx;
-        g_batch = common_batch(g_context);
-        g_chat_templates = common_chat_templates_init(g_model, "");
-
-        common_params_sampling sparams;
-        sparams.temp = 0.6f;
-        sparams.top_k = 40;
-        sparams.top_p = 0.95f;
-        sparams.penalty_repeat = 1.08f;
-        g_sampler = common_sampler_init(g_model, sparams);
-        if (!g_sampler) {
-            set_last_error("common_sampler_init returned null");
-            unload_locked();
-            return 2;
-        }
-
-        LOGi("Loaded GGUF model=%s n_ctx=%d threads=%d", path.c_str(), g_n_ctx, n_threads);
-        return 0;
+        return rc;
     } catch (const std::bad_alloc &e) {
         set_last_error(e.what());
         LOGe("OOM loading model: %s", e.what());

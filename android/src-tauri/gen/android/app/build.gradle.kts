@@ -40,6 +40,9 @@ android {
                 arguments += "-DGGML_BACKEND_DL=ON"
                 arguments += "-DGGML_CPU_ALL_VARIANTS=ON"
                 arguments += "-DGGML_LLAMAFILE=OFF"
+                arguments += "-DGGML_VULKAN=ON"
+                arguments += "-DGGML_VULKAN_SHADERC_SHARED=ON"
+                arguments += "-DANDROID_PLATFORM=android-28"
             }
         }
     }
@@ -112,7 +115,9 @@ dependencies {
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.0")
 }
 
-val llamaMissing = !rootProject.file("../../../third_party/llama.cpp/CMakeLists.txt").exists()
+val llamaMissing = !rootProject.file("../../../third_party/llama.cpp/CMakeLists.txt").exists() ||
+    !rootProject.file("../../../third_party/vulkan-hpp/include/vulkan/vulkan.hpp").exists() ||
+    !rootProject.file("../../../third_party/vulkan-hpp/include/spirv/unified1/spirv.hpp").exists()
 val setupLlamaPath = rootProject.file("../../../scripts/setup-llama.sh").absolutePath
 val ensureLlamaCpp by tasks.registering(Exec::class) {
     enabled = llamaMissing
