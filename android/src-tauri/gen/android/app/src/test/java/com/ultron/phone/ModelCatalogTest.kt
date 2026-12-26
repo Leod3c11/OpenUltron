@@ -74,5 +74,12 @@ class ModelCatalogTest {
             MemoryRisk.INSUFFICIENT,
             ModelCatalog.assessMemory(total12Gb, 3L * gib, 9_001_752_960L, 8192),
         )
+        // Regression: 12 GB phone reporting ~3.5 GiB uncached availMem still runs Qwen3 8B via mmap + page cache reclaim.
+        val pocoTotal = (11.4 * gib).toLong()
+        val pocoAvail = (3.5 * gib).toLong()
+        assertEquals(
+            MemoryRisk.TIGHT,
+            ModelCatalog.assessMemory(pocoTotal, pocoAvail, 5_027_783_488L, 2048),
+        )
     }
 }

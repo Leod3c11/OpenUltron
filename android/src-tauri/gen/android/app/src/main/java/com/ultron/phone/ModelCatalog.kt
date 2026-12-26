@@ -148,14 +148,18 @@ object ModelCatalog {
         return withExt.take(96)
     }
 
+    fun kvAndScratchBytes(contextTokens: Int): Long {
+        val ctx = normalizeContextTokens(contextTokens)
+        val kvAndScratchMb = 380L + (ctx.toLong() * 140L) / 1024L
+        return kvAndScratchMb * 1_048_576L
+    }
+
     /**
      * Conservative memory estimate: model weights (mmap-backed pages + runtime buffers) + KV cache scaling with context.
      */
     fun estimateRequiredRamBytes(fileSizeBytes: Long, contextTokens: Int): Long {
-        val ctx = normalizeContextTokens(contextTokens)
-        val kvAndScratchMb = 380L + (ctx.toLong() * 140L) / 1024L
         val weightsWithRuntime = (fileSizeBytes * 1.06).roundToLong()
-        return weightsWithRuntime + kvAndScratchMb * 1_048_576L
+        return weightsWithRuntime + kvAndScratchBytes(contextTokens)
     }
 
     fun assessMemory(
@@ -166,9 +170,14 @@ object ModelCatalog {
     ): MemoryRisk {
         if (totalRamBytes <= 0L || fileSizeBytes <= 0L) return MemoryRisk.OK
         val needed = estimateRequiredRamBytes(fileSizeBytes, contextTokens)
-        // Hard guard: if estimated footprint exceeds 92% of total device RAM, or exceeds available RAM + reclaimable headroom (~1.6 GB)
+        val runtimeNeed = kvAndScratchBytes(contextTokens)
+        // Hard guard 1: model footprint exceeds 92% of physical device RAM.
         if (needed > (totalRamBytes * 0.92).roundToLong()) return MemoryRisk.INSUFFICIENT
-        if (availRamBytes > 0L && needed > availRamBytes + 1_600_000_000L) return MemoryRisk.INSUFFICIENT
+        // Android ActivityManager.availMem excludes reclaimable kernel page cache and cached background apps.
+        // Because GGUF weights are mmap-backed, Android reclaims ~35% of total RAM cleanly under memory pressure.
+        val reclaimableHeadroom = (totalRamBytes * 0.35).roundToLong().coerceAtLeast(1_600_000_000L)
+        if (availRamBytes > 0L && availRamBytes < runtimeNeed + 500_000_000L) return MemoryRisk.INSUFFICIENT
+        if (availRamBytes > 0L && needed > availRamBytes + reclaimableHeadroom) return MemoryRisk.INSUFFICIENT
         if (availRamBytes > 0L && needed > availRamBytes) return MemoryRisk.TIGHT
         if (needed > (totalRamBytes * 0.72).roundToLong()) return MemoryRisk.TIGHT
         return MemoryRisk.OK

@@ -206,5 +206,6 @@ it('blocks all cloud routes and cloudNames when offlineOnly is enabled', () => {
   expect(routes(off, { nvidia: 'pc-nv' }, ask, null, { id: 'qwen3-8b', name: 'Qwen3 8B', supportsVision: false })).toEqual([
     { name: 'Gemma', modelId: 'qwen3-8b', label: 'Qwen3 8B', supportsVision: false, maxTokens: undefined },
   ]);
+  expect(why('Qwen3 8B', new Error('Qwen3 8B could not be loaded (test).'))).toBe('Qwen3 8B could not be loaded (test).');
 });
 

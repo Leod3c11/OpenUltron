@@ -1365,6 +1365,7 @@ export function UltronPage() {
       // Phone without the PC: each of its brains in turn, until one answers.
       const reasons: string[] = [];
       for (const route of alone) {
+        const routeName = 'url' in route ? route.name : route.label || route.name;
         setLocal(route.name === 'Gemma');
         try {
           // Gemma gets the short rules and no worked example: every word costs it time.
@@ -1374,11 +1375,11 @@ export function UltronPage() {
             feed(delta);
           }
           if (full) break;
-          reasons.push(`${route.name} had no answer.`);
+          reasons.push(`${routeName} had no answer.`);
         } catch (e) {
           if (runId !== runIdRef.current) return;
           if (full) break; // never splice a reply from two models
-          reasons.push(why(route.name, e));
+          reasons.push(why(routeName, e));
         }
       }
       if (image && reasons.length && !loadLink().google) reasons.push('A free Google key helps with photos: Settings, AI and keys.');

@@ -757,7 +757,11 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
         val mem = memInfo()
         val risk = ModelCatalog.assessMemory(mem.totalMem, mem.availMem, resolved.file.length(), ctx)
         if (risk == MemoryRisk.INSUFFICIENT) {
-            return invoke.reject("Not enough free memory to load ${resolved.name} ($ctx tokens). Close background apps, set context to 2,048 tokens, or choose a smaller model.")
+            val availMb = mem.availMem / 1_048_576L
+            val totalMb = mem.totalMem / 1_048_576L
+            return invoke.reject(
+                "Not enough free memory to load ${resolved.name} ($ctx tokens, ${availMb} MB free / ${totalMb} MB total). Close background apps, set context to 2,048 tokens, or choose a smaller model.",
+            )
         }
 
         if (resolved.backend == ModelBackend.LITERTLM) {
@@ -782,14 +786,21 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
 
                     val rc = llamaEngine.load(resolved.file.path, ctx)
                     if (rc == 2) {
+                        val detail = llamaEngine.lastError().takeIf { it.isNotBlank() }?.let { " [$it]" } ?: ""
                         llamaEngine.unload()
                         return@execute invoke.reject(
-                            "Out of memory loading ${resolved.name} with $ctx context tokens. Close other apps, lower context to 2,048, or pick a smaller model.",
+                            "Out of memory loading ${resolved.name} with $ctx context tokens. Close other apps, lower context to 2,048, or pick a smaller model.$detail",
                         )
                     }
-                    if (rc != 0) {
+                    if (rc == 3) {
+                        val detail = llamaEngine.lastError().takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
                         llamaEngine.unload()
-                        return@execute invoke.reject("${resolved.name} could not be loaded (unsupported or damaged GGUF file).")
+                        return@execute invoke.reject("GGML CPU backend could not be initialized on this device$detail.")
+                    }
+                    if (rc != 0) {
+                        val detail = llamaEngine.lastError().takeIf { it.isNotBlank() }?.let { ": $it" } ?: ""
+                        llamaEngine.unload()
+                        return@execute invoke.reject("${resolved.name} could not be loaded (unsupported or damaged GGUF file$detail).")
                     }
                     if (stopped) return@execute invoke.reject("Stopped")
 

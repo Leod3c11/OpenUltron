@@ -63,6 +63,8 @@ class LlamaEngine(private val context: Context) {
 
     fun actualContextSize(): Int = if (initialized && loadedPath != null) nativeContextSize() else 0
 
+    fun lastError(): String = if (initialized) nativeLastError() else ""
+
     fun generate(
         roles: Array<String>,
         contents: Array<String>,
@@ -100,6 +102,7 @@ class LlamaEngine(private val context: Context) {
     private external fun nativeLoad(modelPath: String, requestedCtx: Int, requestedThreads: Int): Int
     private external fun nativeContextSize(): Int
     private external fun nativeModelDesc(): String
+    private external fun nativeLastError(): String
     private external fun nativeGenerate(
         roles: Array<String>,
         contents: Array<String>,

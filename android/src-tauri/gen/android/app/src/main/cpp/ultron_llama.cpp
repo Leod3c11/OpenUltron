@@ -41,12 +41,21 @@ common_batch g_batch;
 common_chat_templates_ptr g_chat_templates;
 common_sampler *g_sampler = nullptr;
 int g_n_ctx = MIN_CONTEXT_SIZE;
+std::string g_last_error;
+
+void set_last_error(const std::string &msg) {
+    if (!msg.empty()) g_last_error = msg;
+}
 
 void android_log_cb(enum ggml_log_level level, const char *text, void *) {
     if (!text) return;
     int prio = ANDROID_LOG_INFO;
-    if (level == GGML_LOG_LEVEL_ERROR) prio = ANDROID_LOG_ERROR;
-    else if (level == GGML_LOG_LEVEL_WARN) prio = ANDROID_LOG_WARN;
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        prio = ANDROID_LOG_ERROR;
+        std::string s(text);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        if (!s.empty()) g_last_error = s;
+    } else if (level == GGML_LOG_LEVEL_WARN) prio = ANDROID_LOG_WARN;
     else if (level == GGML_LOG_LEVEL_DEBUG) return;
     __android_log_write(prio, LOG_TAG, text);
 }
@@ -150,6 +159,32 @@ bool ends_with(const std::string &s, const std::string &suffix) {
            s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+void ensure_cpu_backend_loaded(const std::string &lib_dir) {
+    if (!lib_dir.empty()) {
+        LOGi("Loading GGML backends from %s", lib_dir.c_str());
+        ggml_backend_load_all_from_path(lib_dir.c_str());
+    }
+    if (ggml_backend_reg_count() > 0) return;
+
+    // Fallback when native libs are loaded directly from APK without filesystem extraction.
+    static constexpr const char *kCpuVariants[] = {
+        "libggml-cpu-android_armv9.2_2.so",
+        "libggml-cpu-android_armv9.2_1.so",
+        "libggml-cpu-android_armv9.0_1.so",
+        "libggml-cpu-android_armv8.6_1.so",
+        "libggml-cpu-android_armv8.2_2.so",
+        "libggml-cpu-android_armv8.2_1.so",
+        "libggml-cpu-android_armv8.0_1.so",
+        "libggml-cpu.so",
+    };
+    for (const char *soname : kCpuVariants) {
+        if (ggml_backend_load(soname) != nullptr) {
+            LOGi("Loaded GGML CPU backend by soname: %s", soname);
+            break;
+        }
+    }
+}
+
 } // namespace
 
 extern "C"
@@ -157,15 +192,20 @@ JNIEXPORT void JNICALL
 Java_com_ultron_phone_LlamaEngine_nativeInit(JNIEnv *env, jobject, jstring jNativeLibDir) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_backend_ready) return;
+    g_last_error.clear();
     llama_log_set(android_log_cb, nullptr);
     const std::string lib_dir = jstring_to_std(env, jNativeLibDir);
-    if (!lib_dir.empty()) {
-        LOGi("Loading GGML backends from %s", lib_dir.c_str());
-        ggml_backend_load_all_from_path(lib_dir.c_str());
-    }
+    ensure_cpu_backend_loaded(lib_dir);
     llama_backend_init();
     g_backend_ready = true;
-    LOGi("llama.cpp backend ready. System info: %s", llama_print_system_info());
+    LOGi("llama.cpp backend ready (regs=%zu). System info: %s", ggml_backend_reg_count(), llama_print_system_info());
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_ultron_phone_LlamaEngine_nativeLastError(JNIEnv *env, jobject) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return env->NewStringUTF(g_last_error.c_str());
 }
 
 extern "C"
@@ -178,10 +218,20 @@ Java_com_ultron_phone_LlamaEngine_nativeLoad(
         jint requestedThreads) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_cancel.store(false);
+    g_last_error.clear();
     unload_locked();
 
+    if (ggml_backend_reg_count() == 0) {
+        set_last_error("No GGML CPU backend registered.");
+        LOGe("%s", g_last_error.c_str());
+        return 3;
+    }
+
     const std::string path = jstring_to_std(env, jModelPath);
-    if (path.empty()) return 1;
+    if (path.empty()) {
+        set_last_error("Empty model path.");
+        return 1;
+    }
 
     try {
         llama_model_params mparams = llama_model_default_params();
@@ -189,7 +239,8 @@ Java_com_ultron_phone_LlamaEngine_nativeLoad(
 
         g_model = llama_model_load_from_file(path.c_str(), mparams);
         if (!g_model) {
-            LOGe("llama_model_load_from_file failed for %s", path.c_str());
+            if (g_last_error.empty()) set_last_error("llama_model_load_from_file returned null");
+            LOGe("llama_model_load_from_file failed for %s: %s", path.c_str(), g_last_error.c_str());
             return 1;
         }
 
@@ -214,6 +265,7 @@ Java_com_ultron_phone_LlamaEngine_nativeLoad(
 
         g_context = llama_init_from_model(g_model, cparams);
         if (!g_context) {
+            set_last_error("llama_init_from_model returned null (insufficient memory for context)");
             LOGe("llama_init_from_model failed (likely insufficient memory for n_ctx=%d)", n_ctx);
             unload_locked();
             return 2;
@@ -230,6 +282,7 @@ Java_com_ultron_phone_LlamaEngine_nativeLoad(
         sparams.penalty_repeat = 1.08f;
         g_sampler = common_sampler_init(g_model, sparams);
         if (!g_sampler) {
+            set_last_error("common_sampler_init returned null");
             unload_locked();
             return 2;
         }
@@ -237,14 +290,17 @@ Java_com_ultron_phone_LlamaEngine_nativeLoad(
         LOGi("Loaded GGUF model=%s n_ctx=%d threads=%d", path.c_str(), g_n_ctx, n_threads);
         return 0;
     } catch (const std::bad_alloc &e) {
+        set_last_error(e.what());
         LOGe("OOM loading model: %s", e.what());
         unload_locked();
         return 2;
     } catch (const std::exception &e) {
+        set_last_error(e.what());
         LOGe("Exception loading model: %s", e.what());
         unload_locked();
         return 1;
     } catch (...) {
+        set_last_error("Unknown native exception loading model");
         LOGe("Unknown native failure loading model");
         unload_locked();
         return 1;
